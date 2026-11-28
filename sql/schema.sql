@@ -789,3 +789,58 @@ INSERT INTO fin_bank_accounts (bank_name, account_name, account_number, opening_
 ('Oromia Bank', 'Aleltu Farm Company - Main Account', '1000200030004000', 500000.00);
 
 SET FOREIGN_KEY_CHECKS = 1;
+
+-- ============================================================================
+-- Schema parity additions (2026-11-28, audit-final fix).
+-- These tables/columns are referenced by the PHP code but were never created
+-- by any sql/ file before migration 015 — a fresh install from this file
+-- alone used to render blank finance/warehouse/distribution pages (the
+-- queries fatal on the missing columns). They are also in
+-- sql/015_fix_audit_final_2026-11-28.sql for existing databases.
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS `dist_shops` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `shop_name` varchar(150) NOT NULL,
+  `manager_name` varchar(150) NOT NULL,
+  `phone` varchar(50) DEFAULT NULL,
+  `address` varchar(200) DEFAULT NULL,
+  `created_at` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS `emp_status_logs` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `employee_id` int(11) NOT NULL,
+  `old_status` varchar(50) NOT NULL,
+  `new_status` varchar(50) NOT NULL,
+  `reason` varchar(255) NOT NULL,
+  `changed_by` int(11) NOT NULL,
+  `created_at` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `employee_id` (`employee_id`),
+  KEY `changed_by` (`changed_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+ALTER TABLE `dairy_cows` ADD COLUMN IF NOT EXISTS `photo_path` varchar(255) DEFAULT NULL;
+ALTER TABLE `dairy_cows` ADD COLUMN IF NOT EXISTS `purchase_price` decimal(12,2) NOT NULL DEFAULT 0.00;
+ALTER TABLE `dairy_milking_sessions` ADD COLUMN IF NOT EXISTS `calf_liters` decimal(10,2) NOT NULL DEFAULT 0.00;
+ALTER TABLE `dairy_milking_sessions` ADD COLUMN IF NOT EXISTS `other_liters` decimal(10,2) NOT NULL DEFAULT 0.00;
+ALTER TABLE `dairy_milking_sessions` ADD COLUMN IF NOT EXISTS `notes` text DEFAULT NULL;
+ALTER TABLE `dist_dispatches` ADD COLUMN IF NOT EXISTS `shop_id` int(11) DEFAULT NULL;
+ALTER TABLE `dist_vehicles` ADD COLUMN IF NOT EXISTS `default_driver_id` int(11) DEFAULT NULL;
+ALTER TABLE `employees` ADD COLUMN IF NOT EXISTS `national_id` varchar(50) DEFAULT NULL;
+ALTER TABLE `employees` ADD COLUMN IF NOT EXISTS `blood_group` varchar(10) DEFAULT 'O+';
+ALTER TABLE `employees` ADD COLUMN IF NOT EXISTS `amharic_name` varchar(150) DEFAULT NULL;
+ALTER TABLE `employees` ADD COLUMN IF NOT EXISTS `employment_type` enum('permanent','contract','daily','temporary') NOT NULL DEFAULT 'permanent';
+ALTER TABLE `employees` ADD COLUMN IF NOT EXISTS `emergency_contact` varchar(150) DEFAULT NULL;
+ALTER TABLE `employees` ADD COLUMN IF NOT EXISTS `emergency_contact_phone` varchar(50) DEFAULT NULL;
+ALTER TABLE `employees` ADD COLUMN IF NOT EXISTS `phone_alt` varchar(20) DEFAULT NULL;
+ALTER TABLE `feed_harvest_records` ADD COLUMN IF NOT EXISTS `sent_to_store` tinyint(1) NOT NULL DEFAULT 0;
+ALTER TABLE `fin_expenses` ADD COLUMN IF NOT EXISTS `bank_account_id` int(11) DEFAULT NULL;
+ALTER TABLE `fin_expenses` ADD COLUMN IF NOT EXISTS `withdrawal_type` varchar(60) NOT NULL DEFAULT 'operating_expense';
+ALTER TABLE `fin_expenses` ADD COLUMN IF NOT EXISTS `recipient_name` varchar(150) DEFAULT NULL;
+ALTER TABLE `fin_purchase_orders` ADD COLUMN IF NOT EXISTS `material_request_id` int(11) DEFAULT NULL;
+ALTER TABLE `fin_transactions` ADD COLUMN IF NOT EXISTS `payment_method` enum('bank','cash','telebirr','check') DEFAULT 'bank';
+ALTER TABLE `fin_transactions` ADD COLUMN IF NOT EXISTS `reference_number` varchar(64) DEFAULT NULL;
+ALTER TABLE `vet_vaccination_records` ADD COLUMN IF NOT EXISTS `cost` decimal(10,2) NOT NULL DEFAULT 0.00;
+ALTER TABLE `wh_minimum_stock_rules` ADD COLUMN IF NOT EXISTS `daily_burn_override` decimal(10,2) DEFAULT NULL;

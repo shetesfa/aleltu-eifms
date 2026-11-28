@@ -1725,6 +1725,10 @@ function payroll_run_create(string $start, string $end): int
     $stmt->execute([$start, $end, $userId]);
     $id = (int) db()->lastInsertId();
     log_activity('finance', 'create', 'fin_payroll_runs', $id, "Payroll run created {$start} to {$end}");
+    // Provisional slips so the draft shows totals + the employee table
+    // (and bonuses can be added) instead of an empty page. Finalize
+    // recomputes every value, so these are a preview only.
+    payroll_generate_draft_slips($id);
     return $id;
 }
 
@@ -1802,6 +1806,111 @@ function payroll_calculate_pension(float $baseSalary, string $employmentType = '
     ];
 }
 
+/**
+ * Computes one employee's payslip values for a payroll run: absence
+ * deduction, pension (Proclamation 715/2011: 7% employee / 11% employer,
+ * on earned basic only, NEVER on bonuses), taxable gross (earned basic +
+ * preserved allowances, less the tax-exempt employee pension) and income
+ * tax (Proclamation 979/2016). Pure computation + reads; it never writes.
+ * Shared by payroll_finalize() and payroll_generate_draft_slips() so a
+ * draft preview shows exactly the numbers Finalize will produce.
+ */
+function payroll_build_slip_values(array $run, array $emp, int $runId): array
+{
+    $baseSalary = (float) ($emp['base_salary'] ?? 0);
+    $dailyRate = round($baseSalary / 30.0, 2);
+    $empType = $emp['employment_type'] ?? 'permanent';
+
+    // Detailed attendance summary for the period
+    $stmtAtt = db()->prepare(
+        "SELECT
+            SUM(status = 'present') AS present_cnt,
+            SUM(status = 'half_day') AS half_cnt,
+            SUM(status IN ('on_leave', 'leave')) AS leave_cnt,
+            SUM(status = 'absent') AS absent_cnt
+         FROM attendance
+         WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?"
+    );
+    $stmtAtt->execute([$emp['id'], $run['period_start'], $run['period_end']]);
+    $att = $stmtAtt->fetch();
+
+    $presentCnt = (int)($att['present_cnt'] ?? 0);
+    $halfCnt    = (int)($att['half_cnt'] ?? 0);
+    $leaveCnt   = (int)($att['leave_cnt'] ?? 0);
+    $absentCnt  = (int)($att['absent_cnt'] ?? 0);
+
+    // a) Unpaid Absence Deduction (absent + 0.5 for half_day, excluding paid leave)
+    $unpaidAbsentDays = (float)$absentCnt + ((float)$halfCnt * 0.5);
+    $absenceDeduction = round(($baseSalary / 30.0) * $unpaidAbsentDays, 2);
+    $earnedBasic = max(0.0, round($baseSalary - $absenceDeduction, 2));
+
+    // b) Pension (7% Employee, 11% Employer) strictly on earnedBasic, NEVER on bonuses
+    $pension = payroll_calculate_pension($earnedBasic, $empType);
+    $pensionEmp = $pension['employee'];
+    $pensionOrg = $pension['employer'];
+
+    // c) Taxable Gross Income = earnedBasic + preserved allowances,
+    //    less the 7% employee pension (tax-exempt under Proclamation
+    //    979/2016). Allowances added via the add-bonus flow survive
+    //    Finalize (audit 2026-11-15: they were wiped).
+    $chkSlipEarly = db()->prepare("SELECT id, allowances FROM fin_payslips WHERE payroll_run_id = ? AND employee_id = ?");
+    $chkSlipEarly->execute([$runId, $emp['id']]);
+    $existingSlip = $chkSlipEarly->fetch();
+    $existingAllowances = $existingSlip ? (float)($existingSlip['allowances'] ?? 0) : 0.0;
+    $taxableGross = max(0.0, round($earnedBasic + $existingAllowances - $pensionEmp, 2));
+
+    // d) Ethiopian Income Tax Brackets (Proclamation 979/2016)
+    $taxAmount = payroll_calculate_tax($taxableGross);
+
+    // e) Net Pay
+    $grossPay = round($earnedBasic + $existingAllowances, 2);
+    $totalDeductions = round($taxAmount + $pensionEmp, 2);
+    $netPay = max(0.0, round($grossPay - $totalDeductions, 2));
+    $daysWorked = $presentCnt + $leaveCnt + ($halfCnt * 0.5);
+
+    return [
+        'base_salary' => $baseSalary,
+        'daily_rate' => $dailyRate,
+        'days_present' => $daysWorked,
+        'gross_pay' => $grossPay,
+        'allowances' => $existingAllowances,
+        'tax_amount' => $taxAmount,
+        'pension_employee' => $pensionEmp,
+        'pension_employer' => $pensionOrg,
+        'deductions' => $totalDeductions,
+        'net_pay' => $netPay,
+        'existing_slip_id' => $existingSlip ? (int)$existingSlip['id'] : null,
+    ];
+}
+
+/**
+ * Creates provisional payslip rows when a draft run is created, so the
+ * draft shows totals + the employee table (and bonuses can be added)
+ * instead of an empty page. Finalize recomputes every value through the
+ * same helper, so these rows are always a preview, never final.
+ */
+function payroll_generate_draft_slips(int $runId): void
+{
+    $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
+    if (!$run) return;
+    $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave')")->fetchAll();
+    foreach ($employees as $emp) {
+        $v = payroll_build_slip_values($run, $emp, $runId);
+        if ($v['existing_slip_id']) continue; // slip already exists (e.g. bonus added)
+        db()->prepare(
+            "INSERT INTO fin_payslips (
+                payroll_run_id, employee_id, base_salary, daily_rate, days_present,
+                gross_pay, allowances, tax_amount, pension_employee, pension_employer,
+                deductions, net_pay, total_paid, remaining_balance
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?)"
+        )->execute([
+            $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
+            $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
+            $v['deductions'], $v['net_pay'], $v['net_pay']
+        ]);
+    }
+}
+
 function payroll_finalize(int $runId): void
 {
     $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
@@ -1832,60 +1941,12 @@ function payroll_finalize(int $runId): void
     try {
         $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave')")->fetchAll();
         foreach ($employees as $emp) {
-            $baseSalary = (float) ($emp['base_salary'] ?? 0);
-            $dailyRate = round($baseSalary / 30.0, 2);
-            $empType = $emp['employment_type'] ?? 'permanent';
+            // Shared computation (tax 979/2016, pension 715/2011, absence
+            // deduction, preserved allowances) — the same values a draft
+            // preview shows, so Finalize never surprises the reviewer.
+            $v = payroll_build_slip_values($run, $emp, $runId);
 
-            // Detailed attendance summary for the period
-            $stmtAtt = db()->prepare(
-                "SELECT 
-                    SUM(status = 'present') AS present_cnt,
-                    SUM(status = 'half_day') AS half_cnt,
-                    SUM(status IN ('on_leave', 'leave')) AS leave_cnt,
-                    SUM(status = 'absent') AS absent_cnt
-                 FROM attendance 
-                 WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?"
-            );
-            $stmtAtt->execute([$emp['id'], $run['period_start'], $run['period_end']]);
-            $att = $stmtAtt->fetch();
-
-            $presentCnt = (int)($att['present_cnt'] ?? 0);
-            $halfCnt    = (int)($att['half_cnt'] ?? 0);
-            $leaveCnt   = (int)($att['leave_cnt'] ?? 0);
-            $absentCnt  = (int)($att['absent_cnt'] ?? 0);
-
-            // a) Unpaid Absence Deduction (absent + 0.5 for half_day, excluding paid leave)
-            $unpaidAbsentDays = (float)$absentCnt + ((float)$halfCnt * 0.5);
-            $absenceDeduction = round(($baseSalary / 30.0) * $unpaidAbsentDays, 2);
-            $earnedBasic = max(0.0, round($baseSalary - $absenceDeduction, 2));
-
-            // b) Pension (7% Employee, 11% Employer) strictly on baseSalary / earnedBasic, NEVER on bonuses
-            $pension = payroll_calculate_pension($earnedBasic, $empType);
-            $pensionEmp = $pension['employee'];
-            $pensionOrg = $pension['employer'];
-
-            // c) Taxable Gross Income = earnedBasic + preserved allowances,
-            //    less the 7% employee pension (pension is tax-exempt under
-            //    Proclamation 979/2016). Allowances added via the add-bonus
-            //    flow survive Finalize (audit 2026-11-15: they were wiped).
-            $chkSlipEarly = db()->prepare("SELECT id, allowances FROM fin_payslips WHERE payroll_run_id = ? AND employee_id = ?");
-            $chkSlipEarly->execute([$runId, $emp['id']]);
-            $existingSlip = $chkSlipEarly->fetch();
-            $existingAllowances = $existingSlip ? (float)($existingSlip['allowances'] ?? 0) : 0.0;
-            $taxableGross = max(0.0, round($earnedBasic + $existingAllowances - $pensionEmp, 2));
-
-            // d) Ethiopian Income Tax Brackets (Proclamation 979/2016)
-            $taxAmount = payroll_calculate_tax($taxableGross);
-
-            // e) Net Pay
-            $grossPay = round($earnedBasic + $existingAllowances, 2);
-            $totalDeductions = round($taxAmount + $pensionEmp, 2);
-            $netPay = max(0.0, round($grossPay - $totalDeductions, 2));
-            $daysWorked = $presentCnt + $leaveCnt + ($halfCnt * 0.5);
-
-            $existingSlipId = $existingSlip ? (int)$existingSlip['id'] : null;
-
-            if ($existingSlipId) {
+            if ($v['existing_slip_id']) {
                 db()->prepare("
                     UPDATE fin_payslips SET
                         base_salary = ?, daily_rate = ?, days_present = ?,
@@ -1894,10 +1955,10 @@ function payroll_finalize(int $runId): void
                         net_pay = ?, remaining_balance = ?
                     WHERE id = ?
                 ")->execute([
-                    $baseSalary, $dailyRate, $daysWorked,
-                    $grossPay, $existingAllowances, $taxAmount,
-                    $pensionEmp, $pensionOrg, $totalDeductions,
-                    $netPay, $netPay, $existingSlipId
+                    $v['base_salary'], $v['daily_rate'], $v['days_present'],
+                    $v['gross_pay'], $v['allowances'], $v['tax_amount'],
+                    $v['pension_employee'], $v['pension_employer'], $v['deductions'],
+                    $v['net_pay'], $v['net_pay'], $v['existing_slip_id']
                 ]);
             } else {
                 db()->prepare(
@@ -1907,9 +1968,9 @@ function payroll_finalize(int $runId): void
                         deductions, net_pay, total_paid, remaining_balance
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?)"
                 )->execute([
-                    $runId, $emp['id'], $baseSalary, $dailyRate, $daysWorked,
-                    $grossPay, $existingAllowances, $taxAmount, $pensionEmp, $pensionOrg,
-                    $totalDeductions, $netPay, $netPay
+                    $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
+                    $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
+                    $v['deductions'], $v['net_pay'], $v['net_pay']
                 ]);
             }
         }
@@ -4364,8 +4425,11 @@ function log_activity(string $module, string $action, string $tableName, int $re
              VALUES (?, ?, ?, ?, ?, ?, ?, NOW())"
         );
         $stmt->execute([$userId, $module, $action, $tableName, $recordId, $details, $ip]);
-    } catch (Throwable) {
-        // Table may not exist or session may not be active — never crash the caller
+    } catch (Throwable $e) {
+        // Table may not exist or session may not be active — never crash the caller,
+        // but do not swallow the failure silently either (audit 2026-11-28: the
+        // empty audit log went unnoticed for weeks because this catch was silent).
+        error_log('log_activity failed (' . $module . '/' . $action . '): ' . $e->getMessage());
     }
 }
 
