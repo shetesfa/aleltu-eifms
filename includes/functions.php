@@ -5164,11 +5164,18 @@ function finance_department_profitability(?string $startDate = null, ?string $en
         // 6. Enterprise Payroll allocation (General Overhead or by employee department)
         $payrollExp = 0.0;
         if ($key === 'general_overhead') {
+            // 2026-11-28 (error-hunt): payroll cost was SUM(net_pay + allowances),
+            // but net_pay ALREADY includes allowances (gross = earnedBasic +
+            // allowances; net = gross - tax - pensionEmp), so every allowance
+            // was counted TWICE — on the Oct 31 data that overstated the
+            // expense by 24,800 ETB. True staff cost = gross pay + the 11%
+            // employer pension. Only FINALIZED runs count: draft runs must
+            // never reach the P&L (their slips are only previews).
             $payrollStmt = db()->prepare(
-                "SELECT pr.id, pr.period_start, pr.period_end, COUNT(ps.id) as staff_count, COALESCE(SUM(ps.net_pay + ps.allowances), 0) as total_payroll
+                "SELECT pr.id, pr.period_start, pr.period_end, COUNT(ps.id) as staff_count, COALESCE(SUM(ps.gross_pay + ps.pension_employer), 0) as total_payroll
                  FROM fin_payroll_runs pr
                  JOIN fin_payslips ps ON ps.payroll_run_id = pr.id
-                 WHERE pr.period_start BETWEEN ? AND ? OR pr.period_end BETWEEN ? AND ?
+                 WHERE pr.status = 'finalized' AND (pr.period_start BETWEEN ? AND ? OR pr.period_end BETWEEN ? AND ?)
                  GROUP BY pr.id"
             );
             $payrollStmt->execute([$startDate, $endDate, $startDate, $endDate]);
