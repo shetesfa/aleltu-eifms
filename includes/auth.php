@@ -45,7 +45,16 @@ function require_role(array|string $allowedRoles): void
     }
     if (!has_role($allowedRoles)) {
         http_response_code(403);
-        die('<h2>403 - You do not have permission to view this page.</h2><p><a href="' . url('/index.php') . '">Back to dashboard</a></p>');
+        // Styled 403 in the app's own look (fix 2026-11-28: the old bare
+        // <h2> died outside the layout). Self-contained on purpose: this
+        // runs before the page includes header.php, so it links the app
+        // stylesheet directly instead of including the header twice.
+        $back = url('/index.php');
+        $msg = current_locale() === 'am'
+            ? 'ይህን ገጽ ለማየት ፈቃድ የለዎትም።'
+            : 'You do not have permission to view this page.';
+        $backLabel = current_locale() === 'am' ? 'ወደ ዳሽቦርድ ተመለስ' : 'Back to dashboard';
+        die('<!DOCTYPE html><html lang="' . h(current_locale()) . '"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>403</title><link rel="stylesheet" href="' . BASE_URL . '/assets/css/app.css"></head><body><div style="max-width:560px;margin:15vh auto 0;padding:24px" class="card"><h2 style="margin-top:0">403</h2><p class="text-muted">' . h($msg) . '</p><p><a href="' . $back . '">' . $backLabel . '</a></p></div></body></html>');
     }
 }
 

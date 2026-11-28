@@ -9,9 +9,15 @@ SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
 
 -- FIX 1: Rename audit_logs to audit_log
--- log_activity() writes to audit_log but schema created audit_logs
-DROP TABLE IF EXISTS audit_log;
-RENAME TABLE audit_logs TO audit_log;
+-- log_activity() writes to audit_log but schema created audit_logs.
+-- Guarded (fix 2026-11-28): the old DROP + RENAME aborted the whole file
+-- on re-run, because audit_logs no longer exists after the first run.
+-- Renames only when the old name exists and the new one does not.
+SET @audit_rename := IF(
+  (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'audit_logs') > 0
+  AND (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'audit_log') = 0,
+  'RENAME TABLE audit_logs TO audit_log', 'SELECT 1');
+PREPARE audit_rename_stmt FROM @audit_rename; EXECUTE audit_rename_stmt; DEALLOCATE PREPARE audit_rename_stmt;
 
 -- FIX 2: dist_dispatches - align with dispatch_create()
 ALTER TABLE dist_dispatches

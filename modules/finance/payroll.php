@@ -463,6 +463,9 @@ if ($selectedRunId > 0) {
                 </div>
 
                 <!-- Run KPI Tiles -->
+                <?php if (!$isFinalized): ?>
+                <p class="text-muted" style="font-size:12px;margin:0 0 12px">⏳ <?= current_locale() === 'am' ? 'ይህ ቅድመ-እይታ ነው — በተመዘገበው መገኘት መሠረት የተሰላ፤ የመጨረሻ ቁጥሮች የሚወሰኑት ደመወዙ ሲጸድቅ (Finalize) ነው።' : 'Preview based on attendance recorded so far — final numbers are computed at Finalize.' ?></p>
+                <?php endif; ?>
                 <?php if (!empty($payslips)): ?>
                 <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(130px, 1fr));gap:10px;margin-bottom:16px">
                     <div style="background:var(--hover);padding:10px;border-radius:6px;border-left:3px solid var(--text-muted)">

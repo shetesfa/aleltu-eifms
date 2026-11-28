@@ -65,6 +65,12 @@ $orders = db()->query(
 )->fetchAll();
 
 $threshold = setting_get('po_approval_threshold') ?? 10000;
+
+// Highest unit price ever paid for each item (excluding the PO itself) —
+// used below to warn before approving an absurd unit price (audit
+// 2026-11-15: PO-6/PO-7 sat at 9,490–10,000 ETB/unit with no warning).
+// One prepared statement, run only for pending-approval rows.
+$prevPriceStmt = db()->prepare("SELECT COALESCE(MAX(unit_price), 0) FROM fin_purchase_orders WHERE stock_item_id = ? AND id != ?");
 ?>
 
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -167,6 +173,19 @@ $threshold = setting_get('po_approval_threshold') ?? 10000;
         <tbody>
             <?php foreach ($orders as $o):
                 $remaining = (float) $o['total_amount'] - (float) $o['amount_paid'];
+                // Legacy rows can have an empty status (created before the
+                // status enum existed): treat them as pending approval so
+                // they show a status and an action instead of blank cells
+                // (PO-3, audit 2026-11-15).
+                $o['status'] = $o['status'] ?: 'pending_approval';
+                // Outlier guard for the approve step (see $prevPriceStmt).
+                $prevMax = 0.0;
+                if ($o['status'] === 'pending_approval') {
+                    $prevPriceStmt->execute([(int)$o['stock_item_id'], (int)$o['id']]);
+                    $prevMax = (float)$prevPriceStmt->fetchColumn();
+                }
+                $priceOutlier = $prevMax > 0 && (float)$o['unit_price'] > 5 * $prevMax;
+                $hugeTotal = (float)$o['total_amount'] > 1000000;
                 $payStatusBadge = ['unpaid' => 'badge sold', 'partial' => 'badge dry', 'paid' => 'badge milking'][$o['payment_status']] ?? 'badge';
                 $payStatusText = match($o['payment_status']) {
                     'paid' => (current_locale() === 'am' ? 'ሙሉ በሙሉ ተከፍሏል' : 'Paid'),
@@ -208,9 +227,14 @@ $threshold = setting_get('po_approval_threshold') ?? 10000;
                     </td>
                     <td>
                         <?php if ($o['status'] === 'pending_approval'): ?>
+                            <?php if ($priceOutlier || $hugeTotal): ?>
+                            <div style="font-size:11px;color:#b3261e;background:#ffebee;padding:6px 8px;border-radius:4px;margin-bottom:6px;font-weight:600">
+                                ⚠️ <?= current_locale() === 'am' ? 'ማስጠንቀቂያ፡ ' : 'Warning: ' ?><?php if ($priceOutlier): ?><?= current_locale() === 'am' ? 'የአንድ ዕቃ ዋጋ ' . number_format((float)$o['unit_price'], 2) . ' ብር ነው — ከዚህ በፊት ለዚህ ዕቃ የተከፈለው ከፍተኛ ዋጋ ' . number_format($prevMax, 2) . ' ብር ነው።' : 'Unit price ' . number_format((float)$o['unit_price'], 2) . ' ETB is over 5x the highest price ever paid for this item (' . number_format($prevMax, 2) . ' ETB).' ?><?php else: ?><?= current_locale() === 'am' ? 'ጠቅላላ ዋጋ ' . number_format((float)$o['total_amount'], 0) . ' ብር ነው — በጣም ከፍተኛ ነው።' : 'Total value ' . number_format((float)$o['total_amount'], 0) . ' ETB is very large.' ?><?php endif; ?> <?= current_locale() === 'am' ? 'ከማጽደቅዎ በፊት ያረጋግጡ።' : 'Verify before approving.' ?>
+                            </div>
+                            <?php endif; ?>
                             <form method="post"><?= csrf_field() ?>
                                 <input type="hidden" name="approve_po" value="<?= (int) $o['id'] ?>">
-                                <button class="btn secondary" type="submit" style="padding:4px 10px;font-size:12px">✓ <?= current_locale() === 'am' ? 'ትዕዛዙን አጽድቅ' : 'Approve PO' ?></button>
+                                <button class="btn secondary" type="submit" style="padding:4px 10px;font-size:12px"<?php if ($priceOutlier || $hugeTotal): ?> onclick="return confirm('<?= current_locale() === 'am' ? 'ዋጋው ከተለመደው በጣም ከፍ ብሏል። በእርግጥ ማጽደቅ ይፈልጋሉ?' : 'This price looks far above normal. Approve anyway?' ?>')"<?php endif; ?>>✓ <?= current_locale() === 'am' ? 'ትዕዛዙን አጽድቅ' : 'Approve PO' ?></button>
                             </form>
                         <?php elseif ($o['status'] === 'approved'): ?>
                             <form method="post"><?= csrf_field() ?>
@@ -219,7 +243,7 @@ $threshold = setting_get('po_approval_threshold') ?? 10000;
                                     🚚 <?= current_locale() === 'am' ? 'ወደ መጋዘን ላክ' : 'Send to Warehouse' ?>
                                 </button>
                             </form>
-                        <?php elseif (in_array($o['status'], ['pending_receipt', 'sent_to_warehouse'], true)): ?>
+                        <?php elseif (in_array($o['status'], ['pending_receipt', 'sent_to_warehouse', 'sent'], true)): ?>
                             <span class="text-muted" style="font-size:12px">
                                 ⏳ <?= current_locale() === 'am' ? 'የርክክብ ማረጋገጫ ይጠብቃል &rarr; ' : 'Waiting for Storekeeper receipt &rarr; ' ?>
                                 <a href="<?= BASE_URL ?>/modules/warehouse/receiving.php" style="text-decoration:underline"><?= current_locale() === 'am' ? 'የርክክብ ገጽ' : 'Receiving Portal' ?></a>

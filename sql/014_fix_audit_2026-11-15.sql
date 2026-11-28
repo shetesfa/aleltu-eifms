@@ -41,6 +41,40 @@
 SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
 
+-- 0. Self-sufficiency (fix 2026-11-28): this file ALTERs
+--    dept_material_requests below, but that table is created by migration
+--    v2, which runs AFTER the 00x files in numeric order. Create it here
+--    (live-database definition) so 014 works in ANY order. CREATE IF NOT
+--    EXISTS: no-op when v2 already created it.
+CREATE TABLE IF NOT EXISTS `dept_material_requests` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `department_id` int(11) NOT NULL,
+  `stock_item_id` int(11) NOT NULL,
+  `custom_item_name` varchar(150) DEFAULT NULL,
+  `requested_quantity` decimal(12,2) NOT NULL,
+  `note` varchar(255) DEFAULT NULL,
+  `issued_quantity` decimal(12,2) NOT NULL DEFAULT 0.00,
+  `shortage_quantity` decimal(12,2) NOT NULL DEFAULT 0.00,
+  `status` enum('pending','partially_issued','fulfilled','shortage_purchase_raised','sent_to_department','completed','rejected') NOT NULL DEFAULT 'pending',
+  `purchase_request_id` int(11) DEFAULT NULL,
+  `requested_by` int(11) NOT NULL,
+  `fulfilled_by` int(11) DEFAULT NULL,
+  `received_confirmed_at` datetime DEFAULT NULL,
+  `received_confirmed_by` int(11) DEFAULT NULL,
+  `created_at` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `department_id` (`department_id`),
+  KEY `stock_item_id` (`stock_item_id`),
+  KEY `requested_by` (`requested_by`),
+  KEY `fulfilled_by` (`fulfilled_by`),
+  KEY `fk_dmr_received_by` (`received_confirmed_by`),
+  CONSTRAINT `dept_material_requests_ibfk_1` FOREIGN KEY (`department_id`) REFERENCES `departments` (`id`),
+  CONSTRAINT `dept_material_requests_ibfk_2` FOREIGN KEY (`stock_item_id`) REFERENCES `wh_stock_items` (`id`),
+  CONSTRAINT `dept_material_requests_ibfk_3` FOREIGN KEY (`requested_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `dept_material_requests_ibfk_4` FOREIGN KEY (`fulfilled_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_dmr_received_by` FOREIGN KEY (`received_confirmed_by`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
 -- 1. Bank account running balance (code reads/writes it everywhere).
 ALTER TABLE `fin_bank_accounts`
     ADD COLUMN IF NOT EXISTS `current_balance` DECIMAL(14,2) NOT NULL DEFAULT 0.00 AFTER `opening_balance`;
