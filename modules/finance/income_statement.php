@@ -117,13 +117,17 @@ foreach ($expenseRows as $e) {
     $totalExpenses += (float)$e['total_amount'];
 }
 
-// 4. PAYROLL / SALARIES EXPENSE (Gross salaries + 11% Employer Pension contribution + allowances)
+// 4. PAYROLL / SALARIES EXPENSE (Gross salaries + 11% Employer Pension contribution)
+// 2026-11-28 (error-hunt): the SUM used to add "+ ps.allowances", but
+// gross_pay ALREADY includes allowances (gross = earnedBasic + allowances),
+// so every allowance was counted TWICE here too — 24,800 ETB overstatement
+// on the Oct-31 data (261,785 instead of 236,985). Only FINALIZED runs
+// count; draft runs are previews and must not reach the P&L.
 $payStmt = db()->prepare(
-    "SELECT COALESCE(SUM(ps.gross_pay + COALESCE(ps.pension_employer, ps.base_salary * 0.11) + ps.allowances), 0) AS total_salaries
+    "SELECT COALESCE(SUM(ps.gross_pay + COALESCE(ps.pension_employer, ps.base_salary * 0.11)), 0) AS total_salaries
      FROM fin_payslips ps
      JOIN fin_payroll_runs pr ON pr.id = ps.payroll_run_id
-     WHERE pr.period_start BETWEEN ? AND ?
-        OR pr.period_end BETWEEN ? AND ?"
+     WHERE pr.status = 'finalized' AND (pr.period_start BETWEEN ? AND ? OR pr.period_end BETWEEN ? AND ?)"
 );
 $payStmt->execute([$dateFrom, $dateTo, $dateFrom, $dateTo]);
 $totalPayroll = (float)$payStmt->fetchColumn();
@@ -243,9 +247,14 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
         </span>
     </div>
 
-    <?php 
-    $totalAllOutflows = $totalExpenses + $totalPayroll;
-    $cleanNetProfit = $totalRevenue - $totalAllOutflows;
+    <?php
+    // 2026-11-28 (error-hunt): the summary box used to ignore COGS (and other
+    // income/outflows), so it showed a DIFFERENT "Net Profit" than the formal
+    // table below (all-time: -271,235 vs -296,315, exactly COGS 25,080 apart).
+    // Outflows now include COGS + other outflows, and other income is added,
+    // so this box always equals the table's $netProfit.
+    $totalAllOutflows = $totalCogs + $totalExpenses + $totalPayroll + $totalOtherOut;
+    $cleanNetProfit = $totalRevenue - $totalAllOutflows + $totalOtherIn;
     ?>
     <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:14px;align-items:center">
         <!-- 1. REVENUE -->
@@ -259,7 +268,7 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
         <div style="background:rgba(198,40,40,0.07);border:2px solid #c62828;border-radius:8px;padding:14px;text-align:center">
             <div style="font-size:12px;font-weight:700;color:#c62828;text-transform:uppercase">🔴 2. ጠቅላላ የወጣ ወጪና ደሞዝ</div>
             <div style="font-size:20px;font-weight:800;color:#c62828;margin-top:4px">-<?= number_format($totalAllOutflows, 2) ?> ETB</div>
-            <small class="text-muted" style="font-size:11px">የስራ ማስኬጃ (<?= number_format($totalExpenses,0) ?>) + ደሞዝ (<?= number_format($totalPayroll,0) ?>)</small>
+            <small class="text-muted" style="font-size:11px">የስራ ማስኬጃ (<?= number_format($totalExpenses,0) ?>) + ደሞዝ (<?= number_format($totalPayroll,0) ?>) + COGS (<?= number_format($totalCogs,0) ?>)</small>
         </div>
 
         <!-- 3. NET PROFIT / LOSS -->
