@@ -101,10 +101,19 @@ $grossProfit = $totalRevenue - $totalCogs;
 $grossMargin = $totalRevenue > 0 ? ($grossProfit / $totalRevenue) * 100 : 0.0;
 
 // 3. OPERATING EXPENSES (Approved expenses from fin_expenses)
+// 2026-11-28 (error-hunt): fin_expenses carries a withdrawal_type.
+// Only 'operating_expense' rows are operating costs. The other types
+// (holiday_gift, admin_protocol, food_withdrawal, owner_drawing) are
+// withdrawals, NOT operating expenses — counting them here overstated
+// operating expenses by 53,500 ETB on the Oct-31 data (15,000 + 5,000 +
+// 8,500 + 25,000). Non-owner withdrawals are shown below operating
+// profit; owner_drawing is equity (never a P&L expense) and is shown
+// as a memo line only.
 $expStmt = db()->prepare(
     "SELECT category, unit_tag, COALESCE(SUM(amount), 0) AS total_amount, COUNT(id) AS tx_count
      FROM fin_expenses
      WHERE status IN ('approved', 'paid')
+       AND (withdrawal_type IS NULL OR withdrawal_type = '' OR withdrawal_type = 'operating_expense')
        AND expense_date BETWEEN ? AND ?
      GROUP BY category
      ORDER BY total_amount DESC"
@@ -116,6 +125,37 @@ $totalExpenses = 0.0;
 foreach ($expenseRows as $e) {
     $totalExpenses += (float)$e['total_amount'];
 }
+
+// 3b. NON-OPERATING WITHDRAWALS (holiday gifts, protocol, guest food —
+// still reduce net profit, but they are not operating costs)
+$wdStmt = db()->prepare(
+    "SELECT withdrawal_type, COALESCE(SUM(amount), 0) AS total_amount, COUNT(id) AS tx_count
+     FROM fin_expenses
+     WHERE status IN ('approved', 'paid')
+       AND withdrawal_type IS NOT NULL AND withdrawal_type != ''
+       AND withdrawal_type NOT IN ('operating_expense', 'owner_drawing')
+       AND expense_date BETWEEN ? AND ?
+     GROUP BY withdrawal_type
+     ORDER BY total_amount DESC"
+);
+$wdStmt->execute([$dateFrom, $dateTo]);
+$withdrawalRows = $wdStmt->fetchAll();
+$totalWithdrawals = 0.0;
+foreach ($withdrawalRows as $w) {
+    $totalWithdrawals += (float)$w['total_amount'];
+}
+
+// 3c. OWNER DRAWINGS (equity, never a P&L expense — memo only)
+$odStmt = db()->prepare(
+    "SELECT COALESCE(SUM(amount), 0) AS total_amount, COUNT(id) AS tx_count
+     FROM fin_expenses
+     WHERE status IN ('approved', 'paid')
+       AND withdrawal_type = 'owner_drawing'
+       AND expense_date BETWEEN ? AND ?"
+);
+$odStmt->execute([$dateFrom, $dateTo]);
+$ownerDrawingRow = $odStmt->fetch();
+$totalOwnerDrawing = (float)($ownerDrawingRow['total_amount'] ?? 0);
 
 // 4. PAYROLL / SALARIES EXPENSE (Gross salaries + 11% Employer Pension contribution)
 // 2026-11-28 (error-hunt): the SUM used to add "+ ps.allowances", but
@@ -165,18 +205,21 @@ foreach ($otherOutRows as $oo) {
 }
 
 // TOTAL OPERATING EXPENSES & NET PROFIT (VERSION 1: OPERATIONAL P&L)
+// Non-operating withdrawals reduce net profit but are not operating costs;
+// owner drawings never touch the P&L (equity — memo line only).
 $totalOpEx = $totalExpenses + $totalPayroll + $totalOtherOut;
 $operatingProfit = $grossProfit - ($totalExpenses + $totalPayroll);
-$netProfit = $grossProfit - $totalOpEx + $totalOtherIn;
+$netProfit = $grossProfit - $totalOpEx - $totalWithdrawals + $totalOtherIn;
 $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
 } catch (Throwable $e) {
     // A query failed: keep the page rendering (all figures at zero)
     // and show the exact error instead of a white page.
     $pageError = get_class($e) . ': ' . $e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine();
     error_log('income statement data error: ' . $pageError);
-    $revenueRows = $cogsRows = $expenseRows = $otherInRows = $otherOutRows = [];
+    $revenueRows = $cogsRows = $expenseRows = $withdrawalRows = $otherInRows = $otherOutRows = [];
     $totalRevenue = $totalCogs = $grossProfit = $grossMargin = 0.0;
-    $totalExpenses = $totalPayroll = $totalOtherIn = $totalOtherOut = 0.0;
+    $totalExpenses = $totalWithdrawals = $totalOwnerDrawing = 0.0;
+    $totalPayroll = $totalOtherIn = $totalOtherOut = 0.0;
     $totalOpEx = $operatingProfit = $netProfit = $netMargin = 0.0;
 }
 ?>
@@ -251,9 +294,10 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
     // 2026-11-28 (error-hunt): the summary box used to ignore COGS (and other
     // income/outflows), so it showed a DIFFERENT "Net Profit" than the formal
     // table below (all-time: -271,235 vs -296,315, exactly COGS 25,080 apart).
-    // Outflows now include COGS + other outflows, and other income is added,
-    // so this box always equals the table's $netProfit.
-    $totalAllOutflows = $totalCogs + $totalExpenses + $totalPayroll + $totalOtherOut;
+    // Outflows now include COGS + other outflows + non-operating withdrawals,
+    // and other income is added, so this box always equals the table's
+    // $netProfit. Owner drawings are NOT in the outflows (equity, memo only).
+    $totalAllOutflows = $totalCogs + $totalExpenses + $totalPayroll + $totalOtherOut + $totalWithdrawals;
     $cleanNetProfit = $totalRevenue - $totalAllOutflows + $totalOtherIn;
     ?>
     <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:14px;align-items:center">
@@ -268,7 +312,7 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
         <div style="background:rgba(198,40,40,0.07);border:2px solid #c62828;border-radius:8px;padding:14px;text-align:center">
             <div style="font-size:12px;font-weight:700;color:#c62828;text-transform:uppercase">🔴 2. ጠቅላላ የወጣ ወጪና ደሞዝ</div>
             <div style="font-size:20px;font-weight:800;color:#c62828;margin-top:4px">-<?= number_format($totalAllOutflows, 2) ?> ETB</div>
-            <small class="text-muted" style="font-size:11px">የስራ ማስኬጃ (<?= number_format($totalExpenses,0) ?>) + ደሞዝ (<?= number_format($totalPayroll,0) ?>) + COGS (<?= number_format($totalCogs,0) ?>)</small>
+            <small class="text-muted" style="font-size:11px">የስራ ማስኬጃ (<?= number_format($totalExpenses,0) ?>) + ደሞዝ (<?= number_format($totalPayroll,0) ?>) + COGS (<?= number_format($totalCogs,0) ?>) + ማውጣት (<?= number_format($totalWithdrawals,0) ?>)</small>
         </div>
 
         <!-- 3. NET PROFIT / LOSS -->
@@ -439,11 +483,42 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
             </td>
         </tr>
 
-        <!-- 4. OTHER INCOME -->
+        <!-- 4. NON-OPERATING WITHDRAWALS (not operating costs, still reduce net profit) -->
+        <?php if ($totalWithdrawals > 0): ?>
+            <tr style="background:var(--bg);font-weight:bold">
+                <td colspan="2" style="padding:10px 12px;color:#6d4c41;font-size:15px">
+                    4. <?= current_locale() === 'am' ? 'ከስራ ውጭ ማውጣት (NON-OPERATING WITHDRAWALS)' : 'NON-OPERATING WITHDRAWALS' ?>
+                </td>
+                <td style="text-align:right;padding:10px 12px;color:#6d4c41;font-size:15px">ETB</td>
+            </tr>
+            <?php foreach ($withdrawalRows as $w): ?>
+                <tr>
+                    <td style="padding:6px 24px">
+                        <?= h($w['withdrawal_type']) ?>
+                    </td>
+                    <td style="text-align:right;padding:6px 12px;color:var(--text-muted);font-size:12px">
+                        <?= (int)$w['tx_count'] ?> <?= current_locale() === 'am' ? 'ደረሰኞች' : 'vouchers' ?>
+                    </td>
+                    <td style="text-align:right;padding:6px 12px;color:#c62828">
+                        (<?= number_format((float)$w['total_amount'], 2) ?>)
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+            <tr style="border-top:1px solid var(--border);border-bottom:2px solid var(--border);font-weight:bold;background:rgba(109,76,65,0.05)">
+                <td colspan="2" style="padding:10px 12px">
+                    <?= current_locale() === 'am' ? 'ጠቅላላ ከስራ ውጭ ማውጣት (Total Non-Operating Withdrawals)' : 'Total Non-Operating Withdrawals' ?>
+                </td>
+                <td style="text-align:right;padding:10px 12px;color:#c62828;font-size:16px">
+                    (<?= number_format($totalWithdrawals, 2) ?>)
+                </td>
+            </tr>
+        <?php endif; ?>
+
+        <!-- 5. OTHER INCOME -->
         <?php if ($totalOtherIn > 0): ?>
             <tr style="background:var(--bg);font-weight:bold">
                 <td colspan="2" style="padding:8px 12px;color:#2e7d32">
-                    4. <?= current_locale() === 'am' ? 'ሌሎች ገቢዎች (OTHER NON-OPERATING INCOME)' : 'OTHER NON-OPERATING INCOME' ?>
+                    5. <?= current_locale() === 'am' ? 'ሌሎች ገቢዎች (OTHER NON-OPERATING INCOME)' : 'OTHER NON-OPERATING INCOME' ?>
                 </td>
                 <td style="text-align:right;padding:8px 12px">ETB</td>
             </tr>
@@ -464,6 +539,17 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
                 <?= number_format($netProfit, 2) ?> ETB
             </td>
         </tr>
+        <?php if ($totalOwnerDrawing > 0): ?>
+        <!-- Owner drawings: equity, never a P&L expense — memo only -->
+        <tr style="font-style:italic;color:var(--text-muted)">
+            <td colspan="2" style="padding:8px 24px;font-size:13px">
+                📝 <?= current_locale() === 'am' ? 'የባለቤት የግል ማውጣት (Owner drawings — ወጪ አይደለም፣ ለገንዘብ ክትትል ብቻ)' : 'Owner drawings (not an expense — shown for cash visibility only)' ?>
+            </td>
+            <td style="text-align:right;padding:8px 12px;font-size:14px">
+                (<?= number_format($totalOwnerDrawing, 2) ?>)
+            </td>
+        </tr>
+        <?php endif; ?>
     </table>
 </div>
 

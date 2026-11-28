@@ -1533,7 +1533,10 @@ function expense_approve(int $expenseId): void
         if ($bankAccountId) {
             $accType = db()->query("SELECT account_type FROM fin_bank_accounts WHERE id = {$bankAccountId}")->fetchColumn();
             if ($accType === 'cash') $paymentMethod = 'cash';
-            elseif ($accType === 'mobile') $paymentMethod = 'mobile';
+            // 2026-11-28: 'mobile' is NOT a valid fin_transactions.payment_method
+            // (enum is bank/cash/telebirr/check) — approving an expense paid from
+            // a Telebirr account used to fail/roll back here. Telebirr it is.
+            elseif ($accType === 'mobile') $paymentMethod = 'telebirr';
         }
 
         finance_record_transaction(
@@ -5068,15 +5071,41 @@ function finance_department_profitability(?string $startDate = null, ?string $en
         $expStmt->execute([$key, $startDate, $endDate]);
         $directExpRows = $expStmt->fetchAll(PDO::FETCH_ASSOC);
 
+        // 2026-11-28 (error-hunt): fin_expenses carries withdrawal_type.
+        // Only 'operating_expense' rows are operating costs. Non-owner
+        // withdrawals (holiday gifts, protocol, guest food) still count as
+        // department costs but are tracked separately; owner_drawing is
+        // equity — never a cost — and is listed as a memo only.
         $directExp = 0.0;
+        $withdrawalExp = 0.0;
         foreach ($directExpRows as $de) {
             $amt = (float)$de['amount'];
-            $directExp += $amt;
+            $wt = $de['withdrawal_type'] ?: 'operating_expense';
+            if ($wt === 'owner_drawing') {
+                $breakdown['owner_drawings'][] = [
+                    'id'              => $de['id'],
+                    'date'            => $de['expense_date'],
+                    'category'        => $de['category'],
+                    'withdrawal_type' => $wt,
+                    'recipient'       => $de['recipient_name'] ?: '—',
+                    'description'     => $de['description'] ?: $de['category'],
+                    'bank_name'       => $de['bank_name'] ?: 'ዋና ካዝና',
+                    'amount'          => $amt,
+                    'status'          => 'memo — not counted as cost',
+                    'source'          => 'fin_expenses',
+                ];
+                continue;
+            }
+            if ($wt !== 'operating_expense') {
+                $withdrawalExp += $amt;
+            } else {
+                $directExp += $amt;
+            }
             $breakdown['expenses'][] = [
                 'id'              => $de['id'],
                 'date'            => $de['expense_date'],
                 'category'        => $de['category'],
-                'withdrawal_type' => $de['withdrawal_type'] ?: 'operating_expense',
+                'withdrawal_type' => $wt,
                 'recipient'       => $de['recipient_name'] ?: '—',
                 'description'     => $de['description'] ?: $de['category'],
                 'bank_name'       => $de['bank_name'] ?: 'ዋና ካዝና',
@@ -5085,6 +5114,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
                 'source'          => 'fin_expenses',
             ];
         }
+        $deptExp = $directExp + $withdrawalExp;
 
         // 4. Outflow transactions from fin_transactions (purchases, payments)
         $txOutflowStmt = db()->prepare(
@@ -5103,7 +5133,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
             $amt = (float)$to['amount'];
             $txOutflow += $amt;
             // Only add if not duplicate category from direct expenses
-            if ($directExp == 0 || $key === 'warehouse' || $key === 'distribution') {
+            if ($deptExp == 0 || $key === 'warehouse' || $key === 'distribution') {
                 $breakdown['expenses'][] = [
                     'id'          => $to['id'],
                     'date'        => $to['transaction_date'],
@@ -5117,7 +5147,8 @@ function finance_department_profitability(?string $startDate = null, ?string $en
         }
 
         // Use the larger of direct expenses or transaction outflows for that unit
-        $unitOperationalCost = ($directExp > 0 && ($key !== 'warehouse' && $key !== 'distribution')) ? $directExp : max($directExp, $txOutflow);
+        // ($deptExp = operating expenses + non-owner withdrawals; owner drawings excluded)
+        $unitOperationalCost = ($deptExp > 0 && ($key !== 'warehouse' && $key !== 'distribution')) ? $deptExp : max($deptExp, $txOutflow);
 
         // 5. Veterinary health & vaccination record costs (assigned to veterinary or unit)
         $vetRecordCost = 0.0;
