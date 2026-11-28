@@ -30,6 +30,11 @@ $ethMonths = [
     9 => 'ግንቦት', 10 => 'ሰኔ', 11 => 'ሐምሌ', 12 => 'ነሐሴ', 13 => 'ጳጉሜን'
 ];
 
+// 2026-11-28: if ANY query below fails (e.g. a missing table/column on
+// the live database), show the real error on the page instead of dying
+// white. A visible error beats a silent blank page.
+$pageError = null;
+try {
 // 1. REVENUE (From delivered/dispatched goods: milk, eggs, fish, feed, etc.)
 // Include both planned_dispatch_at and fallback created_at, excluding failed/cancelled
 $revStmt = db()->prepare(
@@ -160,6 +165,16 @@ $totalOpEx = $totalExpenses + $totalPayroll + $totalOtherOut;
 $operatingProfit = $grossProfit - ($totalExpenses + $totalPayroll);
 $netProfit = $grossProfit - $totalOpEx + $totalOtherIn;
 $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
+} catch (Throwable $e) {
+    // A query failed: keep the page rendering (all figures at zero)
+    // and show the exact error instead of a white page.
+    $pageError = get_class($e) . ': ' . $e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine();
+    error_log('income statement data error: ' . $pageError);
+    $revenueRows = $cogsRows = $expenseRows = $otherInRows = $otherOutRows = [];
+    $totalRevenue = $totalCogs = $grossProfit = $grossMargin = 0.0;
+    $totalExpenses = $totalPayroll = $totalOtherIn = $totalOtherOut = 0.0;
+    $totalOpEx = $operatingProfit = $netProfit = $netMargin = 0.0;
+}
 ?>
 
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -178,6 +193,14 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
         <a href="<?= BASE_URL ?>/modules/finance/dashboard.php" class="btn secondary">← <?= current_locale() === 'am' ? 'ወደ ዳሽቦርድ' : 'Finance Dashboard' ?></a>
     </div>
 </div>
+
+<?php if (!empty($pageError)): ?>
+<div style="background:#ffebee;border-left:5px solid #b3261e;border-radius:6px;padding:12px 18px;margin-bottom:20px">
+    <strong>⚠️ The report data could not be loaded.</strong>
+    <p style="margin:4px 0 0;word-break:break-word"><?= h($pageError) ?></p>
+    <p style="margin:4px 0 0;font-size:12px">Show this message to the developer — it names the exact database problem.</p>
+</div>
+<?php endif; ?>
 
 <!-- Filter Bar with Ethiopian Calendar -->
 <div class="card no-print" style="margin-bottom:20px;padding:16px 20px">
