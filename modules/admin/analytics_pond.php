@@ -11,7 +11,7 @@ $d = $id > 0 ? an_pond_detail(db(), $id, $f['from'], $f['to']) : null;
 if (!$d) {
     an_audit('detail_not_found', 'fish_ponds', $id, 'analytics_pond');
     http_response_code(404);
-    die('<h2>404 - ' . h(an_t('not_found')) . '</h2><p><a href="<?= BASE_URL ?>/modules/admin/analytics.php">' . h(an_t('back')) . '</a></p>');
+    die('<h2>404 - ' . h(an_t('not_found')) . '</h2><p><a href="' . BASE_URL . '/modules/admin/analytics.php">' . h(an_t('back')) . '</a></p>');
 }
 an_audit('view_pond', 'fish_ponds', $id, "from={$f['from']} to={$f['to']}");
 $p = $d['pond'];
