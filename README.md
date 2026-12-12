@@ -6,6 +6,10 @@ login, cow registration, milking → warehouse transfer, stock issue with the
 negative-stock guard, and the cow-sale lifecycle rule were all verified
 working, not just syntax-checked.
 
+For production hosting, use [DEPLOYMENT.md](DEPLOYMENT.md). Configure database
+credentials through `ALELTU_DB_*` environment variables or the ignored
+`config/local.php`; never commit production secrets or database exports.
+
 ## Setup (XAMPP on Windows, user: tesfa)
 
 **If this is your first time installing:**

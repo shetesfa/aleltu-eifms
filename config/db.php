@@ -2,21 +2,30 @@
 /**
  * Aleltu Farm EIFMS - database connection (plain PDO, XAMPP-ready).
  * Edit these four values to match your XAMPP MySQL setup.
- * Default XAMPP MySQL: host=127.0.0.1, user=root, password=(empty).
+ * Configuration is read from environment variables first, then an ignored
+ * config/local.php file. Copy local.php.example when your host cannot expose
+ * environment variables. Never commit production credentials.
  */
-$isLocal = (php_sapi_name() === 'cli') || in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1', '::1']);
+$localConfig = __DIR__ . '/local.php';
+$local = is_file($localConfig) ? require $localConfig : [];
+if (!is_array($local)) {
+    throw new RuntimeException('config/local.php must return an array.');
+}
+function config_value(string $key, ?string $default = null): ?string {
+    global $local;
+    $value = getenv('ALELTU_' . $key);
+    if ($value !== false && $value !== '') return $value;
+    return isset($local[$key]) && $local[$key] !== '' ? (string)$local[$key] : $default;
+}
 
-if ($isLocal) {
-    define('DB_HOST', '127.0.0.1');
-    define('DB_NAME', 'aleltu_eifms');
-    define('DB_USER', 'root');
-    define('DB_PASS', '');
-} else {
-    // InfinityFree MySQL Details (Get these from InfinityFree vPanel -> MySQL Databases)
-    define('DB_HOST', 'sqlxxx.infinityfree.com'); // e.g., sql102.infinityfree.com
-    define('DB_NAME', 'if0_xxxxxxx_aleltu_eifms'); // Full DB name with prefix
-    define('DB_USER', 'if0_xxxxxxx');             // Your vPanel username
-    define('DB_PASS', 'YOUR_ACCOUNT_PASSWORD');    // Your vPanel password
+$isLocal = (php_sapi_name() === 'cli') || in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1', '::1'], true);
+if (!defined('DB_HOST')) define('DB_HOST', config_value('DB_HOST', $isLocal ? '127.0.0.1' : null));
+if (!defined('DB_NAME')) define('DB_NAME', config_value('DB_NAME', $isLocal ? 'aleltu_eifms' : null));
+if (!defined('DB_USER')) define('DB_USER', config_value('DB_USER', $isLocal ? 'root' : null));
+if (!defined('DB_PASS')) define('DB_PASS', config_value('DB_PASS', $isLocal ? '' : null));
+
+if (!DB_HOST || !DB_NAME || !DB_USER || DB_PASS === null) {
+    throw new RuntimeException('Database configuration is missing. Set ALELTU_DB_HOST, ALELTU_DB_NAME, ALELTU_DB_USER, and ALELTU_DB_PASS, or create config/local.php from local.php.example.');
 }
 
 // Dynamic BASE_URL detection:

@@ -49,11 +49,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             );
             flash(current_locale() === 'am' ? '✓ የዓሣ ምርት ተሰብስቦ ወደ ማዕከላዊ መጋዘን ተልኳል።' : 'Harvest recorded and moved to Warehouse.');
         }
-        $tabRedirect = $_POST['active_tab'] ?? 'summary';
+        $tabRedirect = $_POST['active_tab'] ?? 'harvest';
         header("Location: " . BASE_URL . "/modules/fish/pond_view.php?id={$pondId}&tab=" . urlencode($tabRedirect));
         exit;
     } catch (Throwable $e) {
-        flash('Error: ' . $e->getMessage(), 'error');
+        $tabRedirect = $_POST['active_tab'] ?? 'harvest';
+        flash(current_locale() === 'am' ? 'የስህተት መልእክት፦ ' . $e->getMessage() : 'Error: ' . $e->getMessage(), 'error');
+        header("Location: " . BASE_URL . "/modules/fish/pond_view.php?id={$pondId}&tab=" . urlencode($tabRedirect));
+        exit;
     }
 }
 require_once __DIR__ . '/../../includes/header.php';
@@ -64,7 +67,10 @@ $activeStocks = $activeStocks->fetchAll();
 $currentStock = $activeStocks[0] ?? null;
 
 // Only fresh fish items — sends directly into the warehouse inventory as Fresh Fish
-$items = db()->query("SELECT id, name, sku FROM wh_stock_items WHERE (sku LIKE 'FISH%' OR name LIKE '%ዓሳ%' OR name LIKE '%Fish%') AND name NOT LIKE '%አልፋልፋ%' AND name NOT LIKE '%ድርቆሽ%' AND name NOT LIKE '%መኖ%' ORDER BY id ASC")->fetchAll();
+$items = db()->query("SELECT id, name, sku FROM wh_stock_items WHERE (sku LIKE 'FISH%' OR name LIKE '%ዓሳ%' OR name LIKE '%ዓሣ%' OR name LIKE '%Fish%') AND name NOT LIKE '%አልፋልፋ%' AND name NOT LIKE '%ድርቆሽ%' AND name NOT LIKE '%መኖ%' ORDER BY id ASC")->fetchAll();
+if (empty($items)) {
+    $items = db()->query("SELECT id, name, sku FROM wh_stock_items WHERE sku LIKE 'FISH%' OR name LIKE '%ዓሳ%' OR name LIKE '%ዓሣ%' OR name LIKE '%Fish%'")->fetchAll();
+}
 if (empty($items)) {
     $items = db()->query("SELECT id, name, sku FROM wh_stock_items LIMIT 5")->fetchAll();
 }
@@ -436,41 +442,96 @@ if (!in_array($activeTab, $validTabs)) {
 <!-- TAB 6: HARVEST -->
 <?php if ($activeTab === 'harvest'): ?>
 <div class="card" style="margin-bottom:20px">
-    <h3 style="margin-top:0">🎣 <?= current_locale() === 'am' ? 'የዓሣ ምርት ስብሰባ እና ማስተላለፍ' : 'Harvesting & Transfer to Store' ?></h3>
-    <?php if ($currentStock): ?>
-        <div style="max-width:520px;margin-bottom:20px">
-            <h4>➕ <?= current_locale() === 'am' ? 'ምርት ሰብስብና ወደ መጋዘን ላክ' : 'Harvest Fish' ?></h4>
-            <form method="post"><?= csrf_field() ?>
-                <input type="hidden" name="harvest_stock_id" value="<?= (int) $currentStock['id'] ?>">
-                <input type="hidden" name="active_tab" value="harvest">
-                <div class="form-row">
-                    <div class="form-group">
-                        <label><?= current_locale() === 'am' ? 'የተሰበሰበበት ቀን *' : 'Harvest Date *' ?></label>
-                        <input type="date" name="harvest_date" value="<?= date('Y-m-d') ?>" required>
+    <h3 style="margin-top:0">🎣 <?= current_locale() === 'am' ? 'የዓሣ ምርት ስብሰባ እና ወደ መጋዘን ማስተላለፍ' : 'Harvesting & Transfer to Store' ?></h3>
+    <?php if (!empty($activeStocks)): ?>
+        <?php 
+            $selectedStockId = isset($_GET['stock_id']) ? (int)$_GET['stock_id'] : (int)$currentStock['id'];
+            $selectedStock = null;
+            foreach ($activeStocks as $as) {
+                if ((int)$as['id'] === $selectedStockId) {
+                    $selectedStock = $as;
+                    break;
+                }
+            }
+            if (!$selectedStock) $selectedStock = $activeStocks[0];
+            $liveFishCount = (int)$selectedStock['stocking_quantity'] - (int)$selectedStock['cumulative_mortality'];
+            $estBiomass = fish_estimated_biomass_kg($selectedStock);
+        ?>
+        <div style="display:grid;grid-template-columns:minmax(320px, 520px) 1fr;gap:24px;margin-bottom:24px;align-items:start">
+            <div style="background:var(--bg-card);padding:18px;border-radius:8px;border:1px solid var(--border)">
+                <h4 style="margin-top:0;margin-bottom:14px;color:#1b5e20">➕ <?= current_locale() === 'am' ? 'ምርት ሰብስብና ወደ መጋዘን ላክ' : 'Harvest Fish' ?></h4>
+                <form method="post"><?= csrf_field() ?>
+                    <input type="hidden" name="active_tab" value="harvest">
+                    
+                    <?php if (count($activeStocks) > 1): ?>
+                        <div class="form-group" style="margin-bottom:12px">
+                            <label style="font-weight:700">🐟 የሚሰበሰበው የዓሣ ክምችት (Fish Stock) *</label>
+                            <select name="harvest_stock_id" onchange="window.location.href='?id=<?= $pondId ?>&tab=harvest&stock_id=' + this.value" style="width:100%;padding:8px;font-weight:600">
+                                <?php foreach ($activeStocks as $as): ?>
+                                    <option value="<?= (int)$as['id'] ?>" <?= (int)$as['id'] === (int)$selectedStock['id'] ? 'selected' : '' ?>>
+                                        #<?= $as['id'] ?> - <?= h($as['species']) ?> (ቀሪ ዓሣ፡ <?= (int)$as['stocking_quantity'] - (int)$as['cumulative_mortality'] ?>)
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                    <?php else: ?>
+                        <input type="hidden" name="harvest_stock_id" value="<?= (int) $selectedStock['id'] ?>">
+                    <?php endif; ?>
+
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label><?= current_locale() === 'am' ? 'የተሰበሰበበት ቀን *' : 'Harvest Date *' ?></label>
+                            <input type="date" name="harvest_date" value="<?= date('Y-m-d') ?>" required>
+                        </div>
+                        <div class="form-group">
+                            <label><?= current_locale() === 'am' ? 'የምርት መጠን (ኪ.ግ) *' : 'Qty (kg) *' ?></label>
+                            <input type="number" step="0.01" min="0.1" name="quantity_kg" required placeholder="ምሳሌ፦ 50.0">
+                        </div>
                     </div>
                     <div class="form-group">
-                        <label><?= current_locale() === 'am' ? 'የምርት መጠን (ኪ.ግ) *' : 'Qty (kg) *' ?></label>
-                        <input type="number" step="0.01" name="quantity_kg" required placeholder="50.0">
+                        <label><?= current_locale() === 'am' ? 'ወደ መጋዘን የሚላክበት የዕቃ ዓይነት *' : 'Send to Store as *' ?></label>
+                        <select name="stock_item_id" required style="width:100%;padding:8px">
+                            <?php foreach ($items as $i): ?>
+                                <option value="<?= (int) $i['id'] ?>"><?= h($i['name']) ?> (<?= h($i['sku']) ?>)</option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="form-group" style="background:rgba(218,18,26,0.06);padding:10px 12px;border-radius:6px;border:1px solid rgba(218,18,26,0.2);margin-top:10px">
+                        <label style="display:flex;align-items:center;gap:8px;font-weight:700;color:#b3261e;cursor:pointer">
+                            <input type="checkbox" name="final_harvest" value="1" style="width:auto">
+                            <?= current_locale() === 'am' ? 'ይህ የመጨረሻው ምርት መሰብሰቢያ ነው (ኩሬውን ባዶ ያደርገዋል)' : 'This is the final harvest (empties the pond)' ?>
+                        </label>
+                    </div>
+                    <button class="btn danger" type="submit" style="width:100%;padding:10px;font-size:14px;font-weight:700;margin-top:10px" onclick="return confirm('<?= current_locale() === 'am' ? 'እርግጠኛ ነዎት? የዓሣ ምርቱ ተመዝግቦ በቀጥታ ወደ ዋና መጋዘን ገቢ ይደረጋል።' : 'Confirm harvest record?' ?>')">
+                        🎣 <?= current_locale() === 'am' ? 'ምርቱን መዝግብና ወደ መጋዘን ላክ' : 'Record Harvest' ?>
+                    </button>
+                </form>
+            </div>
+
+            <!-- Stock Status Summary Cards -->
+            <div style="display:flex;flex-direction:column;gap:12px">
+                <div class="card" style="padding:14px;border-left:4px solid #0288d1;background:rgba(2,136,209,0.05);margin:0">
+                    <div style="font-size:12px;color:var(--text-muted)">የተመረጠው ክምችት ዝርያ</div>
+                    <strong style="font-size:16px;color:#01579b"><?= h($selectedStock['species']) ?> (#<?= $selectedStock['id'] ?>)</strong>
+                    <div style="font-size:12px;margin-top:4px">የገቡበት ቀን፦ <?= eth_date($selectedStock['stocking_date']) ?></div>
+                </div>
+
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                    <div class="card" style="padding:12px;border-left:4px solid #2e7d32;margin:0">
+                        <div style="font-size:11px;color:var(--text-muted)">በሕይወት ያሉ ዓሦች</div>
+                        <strong style="font-size:18px;color:#2e7d32"><?= number_format($liveFishCount) ?></strong> pcs
+                    </div>
+                    <div class="card" style="padding:12px;border-left:4px solid #f57f17;margin:0">
+                        <div style="font-size:11px;color:var(--text-muted)">የቀጥታ ባዮማስ ግምት</div>
+                        <strong style="font-size:18px;color:#e65100"><?= $estBiomass > 0 ? number_format($estBiomass, 1) . ' kg' : 'ያልተወሰነ' ?></strong>
                     </div>
                 </div>
-                <div class="form-group">
-                    <label><?= current_locale() === 'am' ? 'ወደ መጋዘን የሚላክበት የዕቃ ዓይነት' : 'Send to Store as' ?></label>
-                    <select name="stock_item_id" required>
-                        <?php foreach ($items as $i): ?>
-                            <option value="<?= (int) $i['id'] ?>"><?= h($i['name']) ?></option>
-                        <?php endforeach; ?>
-                    </select>
+
+                <div class="card" style="padding:12px;border-left:4px solid #6a1b9a;margin:0">
+                    <div style="font-size:11px;color:var(--text-muted)">እስካሁን የተሰበሰበ ጠቅላላ ምርት</div>
+                    <strong style="font-size:18px;color:#4a148c"><?= number_format($selectedStock['cumulative_harvested_kg'], 1) ?> kg</strong>
                 </div>
-                <div class="form-group" style="background:rgba(218,18,26,0.06);padding:10px 12px;border-radius:6px;border:1px solid rgba(218,18,26,0.2)">
-                    <label style="display:flex;align-items:center;gap:8px;font-weight:700;color:#b3261e;cursor:pointer">
-                        <input type="checkbox" name="final_harvest" value="1" style="width:auto">
-                        <?= current_locale() === 'am' ? 'ይህ የመጨረሻው ምርት መሰብሰቢያ ነው (ኩሬውን ባዶ ያደርገዋል)' : 'This is the final harvest (empties the pond)' ?>
-                    </label>
-                </div>
-                <button class="btn danger" type="submit" onclick="return confirm('<?= current_locale() === 'am' ? 'እርግጠኛ ነዎት? የዓሣ ምርቱ ተመዝግቦ ወደ መጋዘን ይላካል።' : 'Confirm harvest record?' ?>')">
-                    🎣 <?= current_locale() === 'am' ? 'ምርቱን መዝግብና ወደ መጋዘን ላክ' : 'Record Harvest' ?>
-                </button>
-            </form>
+            </div>
         </div>
 
         <h4>📋 <?= current_locale() === 'am' ? 'የተሰበሰቡ ምርቶች ታሪክ' : 'Harvest History' ?></h4>

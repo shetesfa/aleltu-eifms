@@ -1,37 +1,54 @@
-# DEPLOYMENT & INSTALLATION (PHASE 9) — Aleltu Farm EIFMS
+# Deployment — Aleltu eIFMS
 
-This document provides system prerequisites and deployment instructions for hosting the **Aleltu Farm EIFMS**.
+Use this guide for a clean GitHub checkout or a release archive. Do not deploy
+from an uncommitted working directory or upload a local database export.
 
----
+## Requirements
 
-## 1. System Requirements
+- PHP 8.1+ with `pdo_mysql`, `openssl`, and `mbstring`
+- MySQL 8.0+ or MariaDB 10.4+
+- Apache 2.4+ with `mod_rewrite` and `mod_headers` (or equivalent Nginx rules)
+- Write access only for the PHP/web-server account to `uploads/`
 
-*   **Operating System**: Windows (XAMPP/IIS) or Linux (Ubuntu/CentOS).
-*   **Web Server**: Apache 2.4+ (with `mod_rewrite` enabled) or Nginx.
-*   **PHP Version**: PHP 8.1+ (with the following extensions enabled: `pdo_mysql`, `openssl`, `mbstring`).
-*   **Database Server**: MySQL 8.0+ or MariaDB 10.4+.
+## Deploy
 
----
+1. Back up the existing application files and database if this replaces a live installation.
+2. Upload or clone the repository into the web root. Keep `config/`, `includes/`, and `sql/` inside the application directory; `.htaccess` denies direct web access to them.
+3. Create an empty UTF-8 (`utf8mb4`) database.
+4. For a new installation, import `sql/schema.sql`, then run each numbered migration in `sql/` in numeric order. `sql/014_production_room.sql` is required for the Production Room module.
+5. Configure the database using server environment variables:
 
-## 2. Step-by-Step Installation
+   ```text
+   ALELTU_DB_HOST=database-host
+   ALELTU_DB_NAME=database-name
+   ALELTU_DB_USER=database-user
+   ALELTU_DB_PASS=strong-secret
+   ```
 
-1.  **Clone / Copy Files**: Extract the codebase zip archive into the web server document root directory (e.g., `c:\xampp\htdocs\aleltu-eifms`).
-2.  **Database Restoration**:
-    *   Log in to the database dashboard (e.g. phpMyAdmin).
-    *   Create an empty database named `aleltu_eifms` with character set collation `utf8mb4_unicode_ci`.
-    *   Import the SQL database schema [`schema.sql`](file:///c:/xampp/htdocs/aleltu-eifms/sql/schema.sql) file.
-3.  **Environment Configuration**:
-    *   Create a local database settings file inside `/config`.
-    *   Provide the target database host, username, password, and port settings.
-4.  **Directory Permissions**:
-    *   Ensure the web server has write access permissions to the root directory for logging and configuration purposes.
+   If the host cannot set environment variables, copy `config/local.php.example` to `config/local.php`, set its values, and keep that file private. It is ignored by Git.
+6. Confirm Apache has `mod_rewrite` and `mod_headers` enabled. For Nginx, reproduce the rewrite rules and security headers from `.htaccess`.
+7. Open the login page. On a fresh schema, sign in with `admin@aleltufarm.com` / `ChangeMe!2026`, immediately change the password, and create least-privilege accounts for each user.
 
----
+## Release checks
 
-## 3. Post-Deployment Verification
+Run these before each release:
 
-1.  Navigate to the login page (e.g., `http://localhost/aleltu-eifms/`).
-2.  Log in using the default system administrator credentials:
-    *   **Email**: `admin@aleltufarm.com`
-    *   **Password**: `ChangeMe!2026`
-3.  Go to **🌱 Demo Data Setup** in the sidebar. Click **Generate Demo Data** to seed sample records and create testing accounts for different operational roles.
+```powershell
+$files = rg --files -g '*.php' -g '!vendor/**' -g '!scratch/**'
+$files | ForEach-Object { php -l $_ }
+php tests/production_room_isolated_test.php
+php tests/analytics/run_tests.php 'path-to-a-sanitized-export.sql'
+```
+
+The analytics test creates and removes only `aleltu_analytics_test`. Set
+`MYSQL_BIN` if the MySQL command is not on PATH. Never point it at production.
+
+Before go-live, complete a browser acceptance pass for every role: login,
+dashboard, permitted workflows, rejected unauthorized pages, logout, and 2FA
+where enabled. Confirm database backup and rollback procedures with the host.
+
+## Rollback
+
+Restore the pre-deployment database backup and application files. Do not delete
+individual stock, dispatch, payroll, or production rows to simulate rollback;
+restore the known-good backup instead.

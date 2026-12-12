@@ -1,6 +1,10 @@
 # Environment & local configs
 .env
 .env.local
+config/local.php
+
+# Local database exports can contain real farm and employee data.
+aleltu_eifms*.sql
 
 # Scratch & temporary development files
 scratch/

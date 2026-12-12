@@ -1,0 +1,10 @@
+<?php
+// Copy this file to config/local.php and replace every value on hosts that
+// cannot provide environment variables. config/local.php is intentionally
+// ignored by Git.
+return [
+    'DB_HOST' => '127.0.0.1',
+    'DB_NAME' => 'aleltu_eifms',
+    'DB_USER' => 'root',
+    'DB_PASS' => '',
+];

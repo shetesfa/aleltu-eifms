@@ -53,6 +53,16 @@ $flashes = get_flashes();
                 <?php endif; ?>
             </button>
         </form>
+        <?php if (has_role(['super_admin', 'general_manager', 'finance_officer'])): ?>
+            <?php
+            $overdueDebtsCount = (int) db()->query("SELECT COUNT(*) FROM fin_bank_debts WHERE status = 'active' AND due_date < CURDATE()")->fetchColumn();
+            ?>
+            <?php if ($overdueDebtsCount > 0): ?>
+                <a href="<?= BASE_URL ?>/modules/finance/bank_debts.php?tab=overdue" class="topbar-btn" title="ቀነ-ቀጠሮ ያለፈባቸው <?= $overdueDebtsCount ?> የባንክ ዕዳዎች አሉ!" style="background:#b71c1c;color:#fff;border-radius:4px;padding:4px 8px;font-size:11px;font-weight:700;display:inline-flex;align-items:center;gap:4px;text-decoration:none">
+                    🚨 <?= $overdueDebtsCount ?> የባንክ ዕዳ!
+                </a>
+            <?php endif; ?>
+        <?php endif; ?>
         <a href="<?= BASE_URL ?>/modules/notifications.php" class="topbar-btn" title="<?= h(t('nav.notifications', 'ማሳወቂያዎች')) ?>" style="position:relative;padding:5px 8px;margin:0;text-decoration:none;display:inline-flex;align-items:center">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
             <?php $unread = notifications_unread_count(); ?>
@@ -117,6 +127,9 @@ if ($userRole === 'super_admin') {
                 ['url' => BASE_URL . '/modules/finance/income_statement.php', 'label' => (current_locale()==='am'?'የትርፍና ኪሳራ መግለጫ (P&L)':'Income Statement (P&L)'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/finance/expenses.php',         'label' => (current_locale()==='am'?'ወጪዎችና ማጽደቂያዎች':'Expenses & Approvals'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/finance/payroll.php',          'label' => (current_locale()==='am'?'የሰራተኞች ደሞዝ ክፍያ':'Staff Payroll Oversight'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/staff_loans.php',      'label' => (current_locale()==='am'?'የሰራተኞች ብድርና ቅድመ ክፍያ':'Staff Loans & Advances'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/contracts.php',        'label' => (current_locale()==='am'?'የሰራተኞች ኮንትራት ክፍያ':'Staff Contract Payments'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/bank_debts.php',        'label' => (current_locale()==='am'?'የባንክ ዕዳና ብድር ቁጥጥር':'Bank Debts & Loans'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/finance/transfer.php',         'label' => (current_locale()==='am'?'የአካውንቶች ዝውውር':'Internal Transfers'), 'roles' => ['super_admin']],
             ]
         ],
@@ -168,6 +181,7 @@ if ($userRole === 'super_admin') {
                 ['url' => BASE_URL . '/modules/dairy/cow_history.php',      'label' => t('nav.cow_history', 'Cow Full History'),           'roles' => ['general_manager', 'dairy_manager']],
                 ['url' => BASE_URL . '/modules/dairy/cow_exit_history.php', 'label' => (current_locale()==='am'?'የሽያጭና ሞት ታሪክ':'Sale & Death History'), 'roles' => ['general_manager', 'dairy_manager']],
                 ['url' => BASE_URL . '/modules/dairy/material_request.php', 'label' => t('reqs.title_dairy', 'Feed & Supplies Request'),   'roles' => ['dairy_manager', 'general_manager']],
+                ['url' => BASE_URL . '/modules/production/dashboard.php',   'label' => (current_locale()==='am'?'የወተት ማቀነባበሪያ':'Production Room'), 'roles' => ['general_manager', 'dairy_manager', 'warehouse_keeper', 'production_operator', 'production_verifier', 'production_manager']],
             ]
         ],
         [
@@ -247,6 +261,9 @@ if ($userRole === 'super_admin') {
                 ['url' => BASE_URL . '/modules/finance/receivables.php',      'label' => (current_locale()==='am'?'ተሰብሳቢ ሂሳቦች':'Receivables'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/payables.php',         'label' => (current_locale()==='am'?'ተከፋይ ሂሳቦች':'Payables'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/payroll.php',          'label' => (current_locale()==='am'?'የሰራተኞች ወርሃዊ ደሞዝ':'Staff Payroll & Salaries'), 'roles' => ['general_manager', 'finance_officer']],
+                ['url' => BASE_URL . '/modules/finance/staff_loans.php',      'label' => (current_locale()==='am'?'የሰራተኞች ብድርና ቅድመ ክፍያ':'Staff Loans & Advances'), 'roles' => ['general_manager', 'finance_officer']],
+                ['url' => BASE_URL . '/modules/finance/contracts.php',        'label' => (current_locale()==='am'?'የሰራተኞች ኮንትራት ክፍያ':'Staff Contract Payments'), 'roles' => ['general_manager', 'finance_officer']],
+                ['url' => BASE_URL . '/modules/finance/bank_debts.php',        'label' => (current_locale()==='am'?'የባንክ ዕዳና ብድር ቁጥጥር':'Bank Debts & Loans'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/cheques.php',          'label' => (current_locale()==='am'?'የቼክ ሂሳቦችና እንቅስቃሴ':'Cheque Management'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/expenses.php',         'label' => (current_locale()==='am'?'ዕለታዊ ወጪዎች':'Daily Expenses'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/income_statement.php', 'label' => (current_locale()==='am'?'ቀላል የትርፍና ኪሳራ መግለጫ':'Simple Profit & Loss (P&L)'), 'roles' => ['general_manager', 'finance_officer']],

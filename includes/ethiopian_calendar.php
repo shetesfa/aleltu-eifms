@@ -5,7 +5,13 @@
  */
 
 class EthiopianDate {
-    const ETHIOPIC_EPOCH = 1723856;
+    /*
+     * Julian day number for Meskerem 1, Ethiopian year 1.  The previous
+     * value was 365 days too early, causing every displayed and filtered
+     * Ethiopian date to be one year behind (for example 2018-01-01 became
+     * 2024-09-11 rather than 2025-09-11).
+     */
+    const ETHIOPIC_EPOCH = 1724221;
 
     public static array $months = [
         1 => 'መስከረም',

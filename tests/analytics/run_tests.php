@@ -21,7 +21,11 @@ function ok(string $name, bool $cond, string $detail = ''): void {
 }
 function section(string $s): void { echo "\n== $s\n"; }
 function sh(string $cmd): array { exec($cmd . ' 2>&1', $out, $rc); return [$rc, implode("\n", $out)]; }
-$mysqlCli = 'mysql -h' . escapeshellarg($host) . ' -u' . escapeshellarg($user) . ($pass !== '' ? ' -p' . escapeshellarg($pass) : '') . ' --default-character-set=utf8mb4';
+$mysqlBin = getenv('MYSQL_BIN') ?: 'mysql';
+if (DIRECTORY_SEPARATOR === '\\' && $mysqlBin === 'mysql' && is_file('C:\\xampp\\mysql\\bin\\mysql.exe')) {
+    $mysqlBin = 'C:\\xampp\\mysql\\bin\\mysql.exe';
+}
+$mysqlCli = escapeshellarg($mysqlBin) . ' -h' . escapeshellarg($host) . ' -u' . escapeshellarg($user) . ($pass !== '' ? ' -p' . escapeshellarg($pass) : '') . ' --default-character-set=utf8mb4';
 
 /* ---------------------------------------------------------------- 1. syntax */
 section('1. PHP syntax of every analytics file');
@@ -198,8 +202,13 @@ ok('CSV formula injection guarded', an_csv_safe('=1+1') === "'=1+1" && an_csv_sa
 /* ---------------------------------------------------------------- 6. authorization via real page execution */
 section('6. Authorization (pages executed as different roles)');
 $render = function (string $page, string $role, string $qs, ?string $post = null) use ($root, $host, $user, $pass): string {
-    $env = 'AN_DB_HOST=' . escapeshellarg($host) . ' AN_DB_USER=' . escapeshellarg($user) . ' AN_DB_PASS=' . escapeshellarg($pass);
-    $cmd = "$env php " . escapeshellarg("$root/tests/analytics/render_page.php") . ' ' . escapeshellarg($page) . ' ' . escapeshellarg($role) . ' ' . escapeshellarg($qs) . ($post !== null ? ' ' . escapeshellarg($post) : '');
+    // putenv is inherited by the child on Windows and Unix. Prefixing a command
+    // with VAR=value only works in POSIX shells and caused the role-page checks
+    // to hang/fail on Windows.
+    putenv('AN_DB_HOST=' . $host);
+    putenv('AN_DB_USER=' . $user);
+    putenv('AN_DB_PASS=' . $pass);
+    $cmd = 'php ' . escapeshellarg("$root/tests/analytics/render_page.php") . ' ' . escapeshellarg($page) . ' ' . escapeshellarg($role) . ' ' . escapeshellarg($qs) . ($post !== null ? ' ' . escapeshellarg($post) : '');
     return (string)shell_exec($cmd . ' 2>&1');
 };
 $cowId = (int)$cows[0]['id'];

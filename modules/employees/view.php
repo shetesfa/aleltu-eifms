@@ -98,7 +98,8 @@ $statusLogs = $statusLogs->fetchAll();
         </h2>
         <p class="text-muted" style="margin:0"><?= h($emp['employee_number']) ?> &bull; <?= h($emp['department_name'] ?: 'No Department') ?> &bull; <?= h($emp['job_title'] ?: 'No Title') ?></p>
     </div>
-    <div style="display:flex;gap:8px">
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <a href="<?= BASE_URL ?>/modules/employees/clearance.php?id=<?= (int)$id ?>" class="btn" style="background:#00695c;border-color:#00695c;color:#fff;font-weight:700">📄 <?= current_locale() === 'am' ? 'የክሊራንስና የዕዳ ነፃ ሰነድ' : 'Clearance & Exit Certificate' ?></a>
         <a href="<?= BASE_URL ?>/modules/employees/photo_upload.php?id=<?= (int)$id ?>" class="btn secondary">📷 Photo</a>
         <a href="<?= BASE_URL ?>/modules/employees/id_card.php?id=<?= (int)$id ?>" target="_blank" class="btn secondary">🆔 ID Card</a>
         <a href="<?= BASE_URL ?>/modules/employees/list.php" class="btn secondary">&larr; Back to Directory</a>

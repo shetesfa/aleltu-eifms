@@ -258,46 +258,56 @@ function milking_session_total(int $sessionId): float
  */
 function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkItemId, float $calfLiters = 0.0, float $otherLiters = 0.0, string $notes = ''): void
 {
+    if ($calfLiters < 0 || $otherLiters < 0) {
+        throw new InvalidArgumentException('Milk allocations cannot be negative.');
+    }
+    db()->beginTransaction();
+    try {
+    $sessionStmt = db()->prepare("SELECT * FROM dairy_milking_sessions WHERE id = ? FOR UPDATE");
+    $sessionStmt->execute([$sessionId]);
+    $session = $sessionStmt->fetch();
+    if (!$session) throw new RuntimeException('Milking session not found.');
+    $existing = db()->prepare("SELECT id FROM dairy_milk_transfers WHERE milking_session_id = ? FOR UPDATE");
+    $existing->execute([$sessionId]);
+    if ($existing->fetchColumn()) {
+        db()->commit();
+        return;
+    }
+    if (!empty($session['closed_at'])) {
+        throw new RuntimeException('This historic session is already closed without a linked transfer. Use the approved reconciliation process; do not repost stock.');
+    }
     $grossTotal = milking_session_total($sessionId);
-    $session = db()->query("SELECT * FROM dairy_milking_sessions WHERE id = " . (int)$sessionId)->fetch();
     $sessionType = $session['session_type'] ?? 'milking';
     $sessionDate = $session['session_date'] ?? date('Y-m-d');
 
     // Master Prompt 5.4: Net warehouse milk = Gross milk production - Calf milk consumption - Other
     $netTransfer = max(0.0, $grossTotal - $calfLiters - $otherLiters);
 
+    if (($calfLiters + $otherLiters) > $grossTotal) {
+        throw new InvalidArgumentException('Calf and other allocations cannot exceed gross milk yield.');
+    }
     // Record calf and other allocations on the session
     db()->prepare("UPDATE dairy_milking_sessions SET closed_at = NOW(), calf_liters = ?, other_liters = ?, notes = ? WHERE id = ?")
         ->execute([$calfLiters, $otherLiters, $notes ?: null, $sessionId]);
 
     if ($netTransfer > 0) {
-        // Automatically receive milk into warehouse batches and sync total
+        // Farm milk is created by this session. It enters the shared ledger once.
         $rawMilkItemId = $milkItemId ?: 1;
-        stock_receive($warehouseId, $rawMilkItemId, $netTransfer, 'dairy', null, 'milking_session_' . $sessionId, 0.0);
-
-        // Also record store receiving tracking entry
-        $dispatchCode = 'MILK-' . $sessionId . '-' . date('Ymd') . '-' . rand(1000, 9999);
-        $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
-        $desc = "Daily Milking ({$sessionType} session, {$sessionDate}): Gross {$grossTotal}L, Calf Consumed {$calfLiters}L, Net to Store {$netTransfer}L";
-        $stmt = db()->prepare(
-            "INSERT INTO wh_store_receiving
-             (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, sent_by, status)
-             VALUES (?, 'dairy', ?, ?, ?, ?, ?, 'verified_received')"
-        );
-        $stmt->execute([
-            $dispatchCode,
-            $desc,
-            $warehouseId,
-            $rawMilkItemId,
-            $netTransfer,
-            $userId
-        ]);
+        $stockBatchId = stock_receive($warehouseId, $rawMilkItemId, $netTransfer, 'dairy', null, 'milking_session_' . $sessionId, 0.0);
+        $userId = (function_exists('current_user') && current_user()) ? (int) current_user()['id'] : (int)$session['recorded_by'];
+        db()->prepare("INSERT INTO dairy_milk_transfers (milking_session_id, warehouse_id, stock_item_id, quantity_liters, stock_batch_id, transferred_by) VALUES (?, ?, ?, ?, ?, ?)")
+            ->execute([$sessionId, $warehouseId, $rawMilkItemId, $netTransfer, $stockBatchId, $userId]);
 
         notify_targeted(
             'warehouse',
             "Daily milk yield from Dairy ({$netTransfer} Liters net of {$grossTotal}L gross, {$sessionType} session) added to Warehouse inventory.",
             'high', null, 8, null, BASE_URL . '/modules/warehouse/stock.php'
         );
+    }
+    db()->commit();
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
+        throw $e;
     }
 }
 
@@ -2112,8 +2122,12 @@ function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $i
         if (!$stock) throw new RuntimeException('Fish stock not found.');
 
         $biomass = fish_estimated_biomass_kg($stock);
-        if ($biomass > 0 && $quantityKg > $biomass) {
-            throw new RuntimeException("Harvest of {$quantityKg}kg exceeds estimated live biomass of {$biomass}kg (BR-F02).");
+        // Allow up to 25% tolerance above estimated biomass for unrecorded natural growth
+        $maxAllowed = $biomass > 0 ? round($biomass * 1.25, 2) : 0;
+        if ($biomass > 0 && $quantityKg > $maxAllowed) {
+            $errAm = "የተሰበሰበው ምርት ({$quantityKg} ኪ.ግ) በኩሬው ውስጥ ካለው የተገመተ የዓሣ ክብደት ({$biomass} ኪ.ግ + 25% ተለዋዋጭነት) በላይ ነው። እባክዎ መጠኑን ያስተካክሉ ወይም አዲስ የእድገት ናሙና ይመዝግቡ።";
+            $errEn = "Harvest of {$quantityKg}kg exceeds estimated live biomass of {$biomass}kg (max allowed with tolerance: {$maxAllowed}kg).";
+            throw new RuntimeException(current_locale() === 'am' ? $errAm : $errEn);
         }
 
         $type = $isFinalHarvest ? 'full' : 'partial';
@@ -4171,19 +4185,134 @@ function notify_role(string $roleSlug, string $title, string $message, string $u
 function log_activity(string $module, string $action, string $tableName, int $recordId = 0, string $details = ''): void
 {
     try {
-        $userId = 0;
-        if (session_status() !== PHP_SESSION_NONE || isset($_SESSION['user_id'])) {
-            $userId = (int)($_SESSION['user_id'] ?? 0);
-        }
+        $userId = (int)($_SESSION['user']['id'] ?? $_SESSION['user_id'] ?? 0);
         $ip = $_SERVER['REMOTE_ADDR'] ?? 'cli';
         $stmt = db()->prepare(
             "INSERT INTO audit_log (user_id, module, action, record_table, record_id, details, ip_address, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, NOW())"
         );
-        $stmt->execute([$userId, $module, $action, $tableName, $recordId, $details, $ip]);
+        $stmt->execute([$userId ?: null, $module, $action, $tableName, $recordId, $details, $ip]);
     } catch (Throwable) {
         // Table may not exist or session may not be active — never crash the caller
     }
+}
+
+/* ===================== PRODUCTION ROOM ===================== */
+function production_location_warehouse(string $type = 'production'): int
+{
+    $stmt = db()->prepare("SELECT warehouse_id FROM pr_locations WHERE location_type = ? AND is_active = 1 LIMIT 1");
+    $stmt->execute([$type]);
+    $id = (int)$stmt->fetchColumn();
+    if (!$id) throw new RuntimeException('Production Room locations have not been configured. Run migration 014 first.');
+    return $id;
+}
+
+function production_audit(string $entityType, int $entityId, string $event, string $details = ''): void
+{
+    $uid = (int)(current_user()['id'] ?? 0);
+    db()->prepare("INSERT INTO pr_audit_events (entity_type, entity_id, event_type, details, performed_by) VALUES (?, ?, ?, ?, ?)")
+        ->execute([$entityType, $entityId, $event, $details ?: null, $uid]);
+    log_activity('production', $event, $entityType, $entityId, $details);
+}
+
+function production_require_action(string $action): void
+{
+    $role = current_user()['role'] ?? '';
+    $allowed = match ($action) {
+        'create' => ['super_admin', 'general_manager', 'dairy_manager', 'production_operator'],
+        'verify' => ['super_admin', 'general_manager', 'warehouse_keeper', 'production_verifier'],
+        'approve' => ['super_admin', 'general_manager', 'production_manager'],
+        default => ['super_admin', 'general_manager', 'dairy_manager', 'warehouse_keeper', 'production_operator', 'production_verifier', 'production_manager'],
+    };
+    if (!in_array($role, $allowed, true)) throw new RuntimeException("You are not authorized to {$action} Production Room records.");
+}
+
+function production_create_milk_receiving(array $d): int
+{
+    production_require_action('create');
+    $physical = (float)($d['physical_quantity_liters'] ?? 0);
+    if ($physical <= 0) throw new InvalidArgumentException('Physical quantity must be greater than zero.');
+    $source = $d['source_type'] ?? '';
+    if (!in_array($source, ['farm_transfer', 'external_supplier', 'shop_buyback'], true)) throw new InvalidArgumentException('Invalid milk source.');
+    if ($source === 'shop_buyback' && empty($d['original_dispatch_reference'])) throw new InvalidArgumentException('Shop buyback requires the original dispatch reference.');
+    $uid = (int)current_user()['id'];
+    $number = 'MR-' . date('YmdHis') . '-' . random_int(100, 999);
+    $prod = production_location_warehouse('production'); $quarantine = production_location_warehouse('quarantine');
+    $accounting = $source === 'shop_buyback' ? 'pending_decision' : 'not_required';
+    $method = $d['settlement_method'] ?? null;
+    if ($method !== null && $method !== '' && !in_array($method, ['receivable_offset','cash_bank'], true)) throw new InvalidArgumentException('Invalid shop settlement method.');
+    $stmt = db()->prepare("INSERT INTO pr_milk_receivings (receiving_number, receiving_at, source_type, source_reference, supplier_name, shop_id, original_dispatch_id, original_dispatch_reference, claimed_quantity_liters, physical_quantity_liters, lot_number, expiry_date, unit_cost, purchase_order_id, settlement_reference, settlement_method, accounting_status, production_warehouse_id, quarantine_warehouse_id, received_by) VALUES (?, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    $stmt->execute([$number, $source, $d['source_reference'] ?? null, $d['supplier_name'] ?? null, $d['shop_id'] ?? null, $d['original_dispatch_id'] ?? null, $d['original_dispatch_reference'] ?? null, $d['claimed_quantity_liters'] ?? null, $physical, $d['lot_number'] ?? null, $d['expiry_date'] ?? null, (float)($d['unit_cost'] ?? 0), $d['purchase_order_id'] ?? null, $d['settlement_reference'] ?? null, $method ?: null, $accounting, $prod, $quarantine, $uid]);
+    $id=(int)db()->lastInsertId(); production_audit('milk_receiving',$id,'created',"{$source}; {$physical} L"); return $id;
+}
+
+function production_approve_milk_receiving(int $id, float $accepted, float $rejected, float $quarantined, string $notes = '', string $rejectionReason = '', string $quarantineReason = ''): void
+{
+    production_require_action('verify');
+    if ($accepted < 0 || $rejected < 0 || $quarantined < 0) throw new InvalidArgumentException('QC quantities cannot be negative.');
+    db()->beginTransaction();
+    try {
+        $s=db()->prepare("SELECT * FROM pr_milk_receivings WHERE id=? FOR UPDATE"); $s->execute([$id]); $r=$s->fetch();
+        if (!$r || $r['qc_status'] !== 'pending') throw new RuntimeException('Receiving is already processed or does not exist.');
+        if ((int)$r['received_by'] === (int)current_user()['id']) throw new RuntimeException('The receiver cannot independently verify the same milk receiving.');
+        if (abs(($accepted+$rejected+$quarantined)-(float)$r['physical_quantity_liters']) > .01) throw new InvalidArgumentException('Accepted, rejected and quarantined quantities must equal physical quantity.');
+        $raw = db()->prepare("SELECT id FROM wh_stock_items WHERE product_class='milk' AND unit IN ('L','l') ORDER BY id LIMIT 1"); $raw->execute(); $rawItem=(int)$raw->fetchColumn(); if (!$rawItem) throw new RuntimeException('Configure a raw milk stock item with unit L first.');
+        $acceptedBatch=null; $quarantineBatch=null;
+        if ($accepted > 0) $acceptedBatch=stock_receive((int)$r['production_warehouse_id'],$rawItem,$accepted,'production_milk_receiving',$r['expiry_date'],'mr_'.$id,(float)$r['unit_cost']);
+        if ($quarantined > 0) $quarantineBatch=stock_receive((int)$r['quarantine_warehouse_id'],$rawItem,$quarantined,'production_milk_quarantine',$r['expiry_date'],'mrq_'.$id,(float)$r['unit_cost']);
+        $status=$quarantined>0 ? 'quarantined' : ($accepted>0 ? 'approved' : 'rejected');
+        db()->prepare("UPDATE pr_milk_receivings SET accepted_quantity_liters=?, rejected_quantity_liters=?, quarantined_quantity_liters=?, qc_status=?, quality_notes=?, rejection_reason=?, quarantine_reason=?, verified_by=?, approved_by=?, approved_at=NOW(), accepted_stock_batch_id=?, quarantine_stock_batch_id=? WHERE id=?")
+          ->execute([$accepted,$rejected,$quarantined,$status,$notes?:null,$rejectionReason?:null,$quarantineReason?:null,(int)current_user()['id'],(int)current_user()['id'],$acceptedBatch,$quarantineBatch,$id]);
+        production_audit('milk_receiving',$id,'qc_approved',"accepted {$accepted} L; rejected {$rejected} L; quarantine {$quarantined} L"); db()->commit();
+    } catch(Throwable $e) { if(db()->inTransaction()) db()->rollBack(); throw $e; }
+}
+
+function production_create_batch(array $data, array $inputs, array $outputs, array $counts = [], array $waste = []): int
+{
+    production_require_action('create');
+    if (!$inputs || !$outputs) throw new InvalidArgumentException('A batch requires at least one input and one finished output.');
+    $wh=production_location_warehouse(); $uid=(int)current_user()['id']; $code='PRB-'.date('YmdHis').'-'.random_int(100,999);
+    db()->beginTransaction();
+    try {
+      db()->prepare("INSERT INTO pr_batches (batch_number,production_warehouse_id,production_started_at,storage_notes,quality_notes,created_by,notes) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        ->execute([$code,$wh,$data['production_started_at'] ?? date('Y-m-d H:i:s'),$data['storage_notes'] ?? null,$data['quality_notes'] ?? null,$uid,$data['notes'] ?? null]);
+      $id=(int)db()->lastInsertId();
+      $i=db()->prepare("INSERT INTO pr_batch_inputs (batch_id,stock_item_id,quantity,unit,input_type) VALUES (?, ?, ?, ?, ?)");
+      foreach($inputs as $x) { if((float)$x['quantity']<=0) throw new InvalidArgumentException('Input quantity must be positive.'); $i->execute([$id,(int)$x['stock_item_id'],(float)$x['quantity'],$x['unit'],$x['input_type']]); }
+      $allocationTotal = array_sum(array_map(fn($x) => (float)($x['allocation_percent'] ?? 0), $outputs));
+      if (abs($allocationTotal - 100.0) > 0.01) throw new InvalidArgumentException('Output cost allocation percentages must total 100%.');
+      $o=db()->prepare("INSERT INTO pr_batch_outputs (batch_id,stock_item_id,product_type,quantity,unit,expiry_date,storage_location,allocation_percent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      $outputIds=[];
+      foreach($outputs as $index => $x) { if((float)$x['quantity']<=0) throw new InvalidArgumentException('Output quantity must be positive.'); $o->execute([$id,(int)$x['stock_item_id'],$x['product_type'],(float)$x['quantity'],$x['unit'],$x['expiry_date'] ?? null,$x['storage_location'] ?? null,(float)$x['allocation_percent']]); $outputIds[$index]=(int)db()->lastInsertId(); }
+      $w=db()->prepare("INSERT INTO pr_batch_waste_byproducts (batch_id,entry_type,description,stock_item_id,quantity,unit,notes) VALUES (?, ?, ?, ?, ?, ?, ?)");
+      foreach($waste as $x) if((float)$x['quantity']>0) $w->execute([$id,$x['entry_type'],$x['description'],$x['stock_item_id'] ?: null,(float)$x['quantity'],$x['unit'],$x['notes'] ?: null]);
+      foreach($counts as $x) { $out=$outputIds[(int)$x['output_index']] ?? 0; $size=(int)$x['container_size_id']; $cups=(int)$x['cup_count']; if(!$out || $cups<1) continue; $v=(float)$x['volume_ml']; db()->prepare("INSERT INTO pr_batch_container_counts (batch_output_id,container_size_id,cup_count,total_volume_liters) VALUES (?, ?, ?, ?)")->execute([$out,$size,$cups,round($cups*$v/1000,3)]); }
+      production_audit('production_batch',$id,'created',$code); db()->commit(); return $id;
+    } catch(Throwable $e) { if(db()->inTransaction())db()->rollBack(); throw $e; }
+}
+
+function production_verify_batch(int $id): void
+{
+  production_require_action('verify');
+  $s=db()->prepare("UPDATE pr_batches SET status='verified',verified_by=?,verified_at=NOW() WHERE id=? AND status='draft' AND created_by<>?");
+  $uid=(int)current_user()['id']; $s->execute([$uid,$id,$uid]); if(!$s->rowCount()) throw new RuntimeException('Only a different authorized employee can verify a draft batch.'); production_audit('production_batch',$id,'verified');
+}
+
+function production_approve_batch(int $id): void
+{
+  production_require_action('approve');
+  $uid=(int)current_user()['id']; db()->beginTransaction();
+  try {
+    $s=db()->prepare("SELECT * FROM pr_batches WHERE id=? FOR UPDATE");$s->execute([$id]);$b=$s->fetch();
+    if(!$b || $b['status']!=='verified') throw new RuntimeException('Only a verified batch can be approved.');
+    if((int)$b['created_by']===$uid || (int)$b['verified_by']===$uid) throw new RuntimeException('Approver must be independent from operator and verifier.');
+    $total=0; $ins=db()->prepare("SELECT * FROM pr_batch_inputs WHERE batch_id=?");$ins->execute([$id]);
+    foreach($ins as $x) { $issue=store_issue_stock((int)$b['production_warehouse_id'],(int)$x['stock_item_id'],(float)$x['quantity'],'production','pr_batch',$id); $cost=(float)$issue['total_cost']; db()->prepare("UPDATE pr_batch_inputs SET issued_cost=? WHERE id=?")->execute([$cost,$x['id']]); $total+=$cost; }
+    $outs=db()->prepare("SELECT * FROM pr_batch_outputs WHERE batch_id=? FOR UPDATE");$outs->execute([$id]);$outs=$outs->fetchAll();
+    foreach($outs as $x) { $cost=round($total*((float)$x['allocation_percent']/100),2); $unit=(float)$x['quantity']>0 ? $cost/(float)$x['quantity']:0; $batch=stock_receive((int)$b['production_warehouse_id'],(int)$x['stock_item_id'],(float)$x['quantity'],'production_output',$x['expiry_date'],'pr_batch_'.$id,$unit); db()->prepare("UPDATE pr_batch_outputs SET output_cost=?,stock_batch_id=? WHERE id=?")->execute([$cost,$batch,$x['id']]); }
+    $by=db()->prepare("SELECT * FROM pr_batch_waste_byproducts WHERE batch_id=? AND entry_type='byproduct' AND stock_item_id IS NOT NULL");$by->execute([$id]); foreach($by as $x) { $batch=stock_receive((int)$b['production_warehouse_id'],(int)$x['stock_item_id'],(float)$x['quantity'],'production_byproduct',null,'pr_batch_'.$id,0); db()->prepare("UPDATE pr_batch_waste_byproducts SET stock_batch_id=? WHERE id=?")->execute([$batch,$x['id']]); }
+    db()->prepare("UPDATE pr_batches SET status='approved',approved_by=?,approved_at=NOW(),locked_at=NOW(),production_completed_at=NOW(),total_input_cost=?,total_output_cost=? WHERE id=?")->execute([$uid,$total,$total,$id]); production_audit('production_batch',$id,'approved_and_posted',"input cost {$total}"); db()->commit();
+  } catch(Throwable $e) { if(db()->inTransaction())db()->rollBack(); throw $e; }
 }
 
 // ─── Retrieve recent audit log entries ─────────────────────────────────────

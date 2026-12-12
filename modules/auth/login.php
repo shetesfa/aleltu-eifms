@@ -83,9 +83,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <button class="btn btn-primary btn-block" type="submit"><?= h(t('login.button')) ?></button>
         </form>
 
-        <div class="demo-notice">
-            <span>🔑 <strong><?= current_locale() === 'am' ? 'የሙከራ መግቢያ' : 'Default Login' ?>:</strong> <?= current_locale() === 'am' ? 'የተጠቃሚ ስም' : 'Username' ?>: admin / Demo@2026</span>
-        </div>
+        <?php if (in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1', '::1'], true)): ?>
+            <div class="demo-notice">
+                <span>🔑 <strong><?= current_locale() === 'am' ? 'የሙከራ መግቢያ' : 'Local default login' ?>:</strong> admin@aleltufarm.com / ChangeMe!2026</span>
+            </div>
+        <?php endif; ?>
     </div>
 </div>
 </body>
