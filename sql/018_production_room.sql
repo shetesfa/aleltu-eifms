@@ -1,5 +1,6 @@
--- Aleltu eIFMS: Production Room (Dairy Processing) -- additive migration.
--- Run once after the existing migrations.  It does not modify historic stock.
+-- Aleltu eIFMS 018: Production Room (Dairy Processing) -- additive migration.
+-- Renumbered from 014_production_room.sql so numeric order is unambiguous:
+-- run after 014_fix_audit, 015, 016 and 017_finance_controls.  It does not modify historic stock.
 
 CREATE TABLE IF NOT EXISTS pr_locations (
     id INT AUTO_INCREMENT PRIMARY KEY,

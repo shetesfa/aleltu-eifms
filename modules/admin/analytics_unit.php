@@ -8,7 +8,7 @@ analytics_guard();
 $unit = (string)($_GET['unit'] ?? '');
 if (!in_array($unit, AN_UNITS, true)) {
     http_response_code(404);
-    die('<h2>404</h2><p><a href="<?= BASE_URL ?>/modules/admin/analytics.php">' . h(an_t('back')) . '</a></p>');
+    die('<h2>404</h2><p><a href="' . BASE_URL . '/modules/admin/analytics.php">' . h(an_t('back')) . '</a></p>');
 }
 $pdo = db();
 $f = an_parse_filters($_GET);

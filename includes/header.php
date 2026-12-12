@@ -55,7 +55,13 @@ $flashes = get_flashes();
         </form>
         <?php if (has_role(['super_admin', 'general_manager', 'finance_officer'])): ?>
             <?php
-            $overdueDebtsCount = (int) db()->query("SELECT COUNT(*) FROM fin_bank_debts WHERE status = 'active' AND due_date < CURDATE()")->fetchColumn();
+            try {
+                $overdueDebtsCount = (int) db()->query("SELECT COUNT(*) FROM fin_bank_debts WHERE status = 'active' AND due_date < CURDATE()")->fetchColumn();
+            } catch (Throwable $e) {
+                // fin_bank_debts comes from sql/017_finance_controls.sql; until
+                // it runs, the badge must never break every page (header).
+                $overdueDebtsCount = 0;
+            }
             ?>
             <?php if ($overdueDebtsCount > 0): ?>
                 <a href="<?= BASE_URL ?>/modules/finance/bank_debts.php?tab=overdue" class="topbar-btn" title="ቀነ-ቀጠሮ ያለፈባቸው <?= $overdueDebtsCount ?> የባንክ ዕዳዎች አሉ!" style="background:#b71c1c;color:#fff;border-radius:4px;padding:4px 8px;font-size:11px;font-weight:700;display:inline-flex;align-items:center;gap:4px;text-decoration:none">

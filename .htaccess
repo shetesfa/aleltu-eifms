@@ -32,3 +32,16 @@ RewriteRule ^scratch/ - [F,L]
 
 # Block migration/utility scripts from public access after deployment
 RewriteRule ^run_final_migration\.php$ - [F,L]
+
+# Force HTTPS on the live host (plain http returned a browser error);
+# localhost development stays on http.
+RewriteCond %{HTTPS} off
+RewriteCond %{HTTP_HOST} !^(localhost|127\.0\.0\.1)(:|$) [NC]
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
+# Block database dumps, manuals and docs in the web root: the sql/ dir was
+# already blocked, but root-level *.sql/*.md/*.docx were downloadable.
+RewriteRule \.(sql|md|docx|zip|bak|log)$ - [F,L,NC]
+RewriteRule ^docs/ - [F,L]
+RewriteRule ^tests/ - [F,L]
+RewriteRule ^uploads/.*\.(php|phtml|phar)$ - [F,L,NC]

@@ -4442,7 +4442,7 @@ function production_location_warehouse(string $type = 'production'): int
     $stmt = db()->prepare("SELECT warehouse_id FROM pr_locations WHERE location_type = ? AND is_active = 1 LIMIT 1");
     $stmt->execute([$type]);
     $id = (int)$stmt->fetchColumn();
-    if (!$id) throw new RuntimeException('Production Room locations have not been configured. Run migration 014 first.');
+    if (!$id) throw new RuntimeException('Production Room locations have not been configured. Run migration 018_production_room.sql first.');
     return $id;
 }
 

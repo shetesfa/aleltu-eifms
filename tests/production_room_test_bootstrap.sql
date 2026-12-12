@@ -28,6 +28,7 @@ CREATE TABLE pr_batch_outputs (id INT AUTO_INCREMENT PRIMARY KEY, batch_id INT, 
 CREATE TABLE pr_batch_container_counts (id INT AUTO_INCREMENT PRIMARY KEY, batch_output_id INT, container_size_id INT, cup_count INT, total_volume_liters DECIMAL(12,3));
 CREATE TABLE pr_batch_waste_byproducts (id INT AUTO_INCREMENT PRIMARY KEY, batch_id INT, entry_type VARCHAR(20), description VARCHAR(150), stock_item_id INT NULL, quantity DECIMAL(12,2), unit VARCHAR(20), stock_batch_id INT NULL, notes TEXT);
 CREATE TABLE pr_audit_events (id INT AUTO_INCREMENT PRIMARY KEY, entity_type VARCHAR(40), entity_id INT, event_type VARCHAR(50), details TEXT, performed_by INT, created_at DATETIME);
+CREATE TABLE wh_store_receiving (id INT AUTO_INCREMENT PRIMARY KEY, dispatch_code VARCHAR(80), source_type VARCHAR(30), source_reference VARCHAR(255), warehouse_id INT, stock_item_id INT, sent_quantity DECIMAL(12,2), sent_by INT, status VARCHAR(30), created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 INSERT INTO roles VALUES (1,'production_operator'),(2,'production_verifier'),(3,'production_manager'),(4,'dairy_manager');
 INSERT INTO users VALUES (1,'Operator','op@test','x',1),(2,'Verifier','ver@test','x',2),(3,'Manager','mgr@test','x',3),(4,'Dairy','dairy@test','x',4);
 INSERT INTO wh_warehouses VALUES (1,'Main','general','test',1),(2,'Production','general','test',1),(3,'Quarantine','milk','test',1);
