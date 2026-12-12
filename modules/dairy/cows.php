@@ -12,7 +12,7 @@ if ($search !== '') {
     $params[] = "%{$search}%";
     $params[] = "%{$search}%";
 }
-$sql .= " ORDER BY c.created_at DESC";
+$sql .= " ORDER BY c.tag_number ASC";
 $stmt = db()->prepare($sql);
 $stmt->execute($params);
 $cows = $stmt->fetchAll();

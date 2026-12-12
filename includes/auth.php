@@ -45,7 +45,16 @@ function require_role(array|string $allowedRoles): void
     }
     if (!has_role($allowedRoles)) {
         http_response_code(403);
-        die('<h2>403 - You do not have permission to view this page.</h2><p><a href="' . url('/index.php') . '">Back to dashboard</a></p>');
+        // Styled 403 in the app's own look (fix 2026-11-28: the old bare
+        // <h2> died outside the layout). Self-contained on purpose: this
+        // runs before the page includes header.php, so it links the app
+        // stylesheet directly instead of including the header twice.
+        $back = url('/index.php');
+        $msg = current_locale() === 'am'
+            ? 'ይህን ገጽ ለማየት ፈቃድ የለዎትም።'
+            : 'You do not have permission to view this page.';
+        $backLabel = current_locale() === 'am' ? 'ወደ ዳሽቦርድ ተመለስ' : 'Back to dashboard';
+        die('<!DOCTYPE html><html lang="' . h(current_locale()) . '"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>403</title><link rel="stylesheet" href="' . BASE_URL . '/assets/css/app.css"></head><body><div style="max-width:560px;margin:15vh auto 0;padding:24px" class="card"><h2 style="margin-top:0">403</h2><p class="text-muted">' . h($msg) . '</p><p><a href="' . $back . '">' . $backLabel . '</a></p></div></body></html>');
     }
 }
 
@@ -95,7 +104,18 @@ function attempt_login(string $username, string $password): string
     $stmt->execute([$username, $username]);
     $row = $stmt->fetch();
 
-    if (!$row || !password_verify($password, $row['password'])) {
+    if (!$row) {
+        return 'invalid';
+    }
+
+    // Brute-force lockout (audit 2026-11-15, Batch 2): 5 failed attempts
+    // lock the account for 15 minutes. Checked BEFORE password_verify so
+    // a locked account cannot be probed.
+    if (login_is_locked($row)) {
+        return 'locked';
+    }
+    if (!password_verify($password, $row['password'])) {
+        login_record_failed_attempt((int)$row['id']);
         return 'invalid';
     }
 
@@ -120,6 +140,7 @@ function attempt_login(string $username, string $password): string
     unset($row['password'], $row['two_factor_enabled'], $row['two_factor_secret']);
     session_regenerate_id(true);
     $_SESSION['user'] = $row;
+    login_reset_failed_attempts((int)$row['id']);
     db()->prepare("UPDATE users SET last_login_at = NOW() WHERE id = ?")->execute([$row['id']]);
     if (function_exists('log_activity')) {
         log_activity('auth', 'login', 'users', (int) $row['id'], 'User logged in');
@@ -149,12 +170,16 @@ function complete_2fa_login(string $code): bool
     $row = $stmt->fetch();
 
     if (!$row || !totp_verify_code($row['two_factor_secret'], $code)) {
+        // A wrong 2FA code counts toward the same lockout as a wrong
+        // password: without it, TOTP codes could be guessed without limit.
+        login_record_failed_attempt((int)$pendingId);
         return false;
     }
 
     unset($_SESSION['pending_2fa_user_id'], $row['two_factor_secret']);
     session_regenerate_id(true);
     $_SESSION['user'] = $row;
+    login_reset_failed_attempts((int)$row['id']);
     db()->prepare("UPDATE users SET last_login_at = NOW() WHERE id = ?")->execute([$row['id']]);
     if (function_exists('log_activity')) {
         log_activity('auth', 'login', 'users', (int) $row['id'], 'User logged in (2FA)');
@@ -193,6 +218,7 @@ function complete_2fa_recovery_login(string $recoveryCode): bool
     unset($_SESSION['pending_2fa_user_id']);
     session_regenerate_id(true);
     $_SESSION['user'] = $row;
+    login_reset_failed_attempts((int)$row['id']);
     db()->prepare("UPDATE users SET last_login_at = NOW() WHERE id = ?")->execute([$row['id']]);
     if (function_exists('log_activity')) {
         log_activity('auth', 'login', 'users', (int) $row['id'], 'User logged in (2FA Recovery Code)');

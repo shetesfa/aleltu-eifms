@@ -3,6 +3,10 @@ require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../config/pos.php';
 require_once __DIR__ . '/ethiopian_calendar.php';
 
+// Server timezone: Addis Ababa. The app had no timezone set anywhere,
+// so every date/time ran on the host's UTC clock (audit 2026-11-15).
+date_default_timezone_set('Africa/Addis_Ababa');
+
 function h(?string $s): string { return htmlspecialchars($s ?? '', ENT_QUOTES, 'UTF-8'); }
 function e(?string $s): string { return htmlspecialchars($s ?? '', ENT_QUOTES, 'UTF-8'); }
 function flash(string $msg, string $type = 'success'): void { $_SESSION['flash'][] = ['msg' => $msg, 'type' => $type]; }
@@ -298,6 +302,25 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
         db()->prepare("INSERT INTO dairy_milk_transfers (milking_session_id, warehouse_id, stock_item_id, quantity_liters, stock_batch_id, transferred_by) VALUES (?, ?, ?, ?, ?, ?)")
             ->execute([$sessionId, $warehouseId, $rawMilkItemId, $netTransfer, $stockBatchId, $userId]);
 
+        // Also record store receiving tracking entry
+        $dispatchCode = 'MILK-' . $sessionId . '-' . date('Ymd') . '-' . rand(1000, 9999);
+        $desc = "Daily Milking ({$sessionType} session, {$sessionDate}): Gross {$grossTotal}L, Calf Consumed {$calfLiters}L, Net to Store {$netTransfer}L";
+        $stmt = db()->prepare(
+            "INSERT INTO wh_store_receiving
+             (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, sent_by, status)
+             VALUES (?, 'dairy', ?, ?, ?, ?, ?, 'pending_receipt')"
+        );
+        $stmt->execute([
+            $dispatchCode,
+            $desc,
+            $warehouseId,
+            $rawMilkItemId,
+            $netTransfer,
+            $userId
+        ]);
+    }
+
+    if ($netTransfer > 0) {
         notify_targeted(
             'warehouse',
             "Daily milk yield from Dairy ({$netTransfer} Liters net of {$grossTotal}L gross, {$sessionType} session) added to Warehouse inventory.",
@@ -1513,7 +1536,10 @@ function expense_approve(int $expenseId): void
         if ($bankAccountId) {
             $accType = db()->query("SELECT account_type FROM fin_bank_accounts WHERE id = {$bankAccountId}")->fetchColumn();
             if ($accType === 'cash') $paymentMethod = 'cash';
-            elseif ($accType === 'mobile') $paymentMethod = 'mobile';
+            // 2026-11-28: 'mobile' is NOT a valid fin_transactions.payment_method
+            // (enum is bank/cash/telebirr/check) — approving an expense paid from
+            // a Telebirr account used to fail/roll back here. Telebirr it is.
+            elseif ($accType === 'mobile') $paymentMethod = 'telebirr';
         }
 
         finance_record_transaction(
@@ -1705,6 +1731,10 @@ function payroll_run_create(string $start, string $end): int
     $stmt->execute([$start, $end, $userId]);
     $id = (int) db()->lastInsertId();
     log_activity('finance', 'create', 'fin_payroll_runs', $id, "Payroll run created {$start} to {$end}");
+    // Provisional slips so the draft shows totals + the employee table
+    // (and bonuses can be added) instead of an empty page. Finalize
+    // recomputes every value, so these are a preview only.
+    payroll_generate_draft_slips($id);
     return $id;
 }
 
@@ -1782,6 +1812,111 @@ function payroll_calculate_pension(float $baseSalary, string $employmentType = '
     ];
 }
 
+/**
+ * Computes one employee's payslip values for a payroll run: absence
+ * deduction, pension (Proclamation 715/2011: 7% employee / 11% employer,
+ * on earned basic only, NEVER on bonuses), taxable gross (earned basic +
+ * preserved allowances, less the tax-exempt employee pension) and income
+ * tax (Proclamation 979/2016). Pure computation + reads; it never writes.
+ * Shared by payroll_finalize() and payroll_generate_draft_slips() so a
+ * draft preview shows exactly the numbers Finalize will produce.
+ */
+function payroll_build_slip_values(array $run, array $emp, int $runId): array
+{
+    $baseSalary = (float) ($emp['base_salary'] ?? 0);
+    $dailyRate = round($baseSalary / 30.0, 2);
+    $empType = $emp['employment_type'] ?? 'permanent';
+
+    // Detailed attendance summary for the period
+    $stmtAtt = db()->prepare(
+        "SELECT
+            SUM(status = 'present') AS present_cnt,
+            SUM(status = 'half_day') AS half_cnt,
+            SUM(status IN ('on_leave', 'leave')) AS leave_cnt,
+            SUM(status = 'absent') AS absent_cnt
+         FROM attendance
+         WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?"
+    );
+    $stmtAtt->execute([$emp['id'], $run['period_start'], $run['period_end']]);
+    $att = $stmtAtt->fetch();
+
+    $presentCnt = (int)($att['present_cnt'] ?? 0);
+    $halfCnt    = (int)($att['half_cnt'] ?? 0);
+    $leaveCnt   = (int)($att['leave_cnt'] ?? 0);
+    $absentCnt  = (int)($att['absent_cnt'] ?? 0);
+
+    // a) Unpaid Absence Deduction (absent + 0.5 for half_day, excluding paid leave)
+    $unpaidAbsentDays = (float)$absentCnt + ((float)$halfCnt * 0.5);
+    $absenceDeduction = round(($baseSalary / 30.0) * $unpaidAbsentDays, 2);
+    $earnedBasic = max(0.0, round($baseSalary - $absenceDeduction, 2));
+
+    // b) Pension (7% Employee, 11% Employer) strictly on earnedBasic, NEVER on bonuses
+    $pension = payroll_calculate_pension($earnedBasic, $empType);
+    $pensionEmp = $pension['employee'];
+    $pensionOrg = $pension['employer'];
+
+    // c) Taxable Gross Income = earnedBasic + preserved allowances,
+    //    less the 7% employee pension (tax-exempt under Proclamation
+    //    979/2016). Allowances added via the add-bonus flow survive
+    //    Finalize (audit 2026-11-15: they were wiped).
+    $chkSlipEarly = db()->prepare("SELECT id, allowances FROM fin_payslips WHERE payroll_run_id = ? AND employee_id = ?");
+    $chkSlipEarly->execute([$runId, $emp['id']]);
+    $existingSlip = $chkSlipEarly->fetch();
+    $existingAllowances = $existingSlip ? (float)($existingSlip['allowances'] ?? 0) : 0.0;
+    $taxableGross = max(0.0, round($earnedBasic + $existingAllowances - $pensionEmp, 2));
+
+    // d) Ethiopian Income Tax Brackets (Proclamation 979/2016)
+    $taxAmount = payroll_calculate_tax($taxableGross);
+
+    // e) Net Pay
+    $grossPay = round($earnedBasic + $existingAllowances, 2);
+    $totalDeductions = round($taxAmount + $pensionEmp, 2);
+    $netPay = max(0.0, round($grossPay - $totalDeductions, 2));
+    $daysWorked = $presentCnt + $leaveCnt + ($halfCnt * 0.5);
+
+    return [
+        'base_salary' => $baseSalary,
+        'daily_rate' => $dailyRate,
+        'days_present' => $daysWorked,
+        'gross_pay' => $grossPay,
+        'allowances' => $existingAllowances,
+        'tax_amount' => $taxAmount,
+        'pension_employee' => $pensionEmp,
+        'pension_employer' => $pensionOrg,
+        'deductions' => $totalDeductions,
+        'net_pay' => $netPay,
+        'existing_slip_id' => $existingSlip ? (int)$existingSlip['id'] : null,
+    ];
+}
+
+/**
+ * Creates provisional payslip rows when a draft run is created, so the
+ * draft shows totals + the employee table (and bonuses can be added)
+ * instead of an empty page. Finalize recomputes every value through the
+ * same helper, so these rows are always a preview, never final.
+ */
+function payroll_generate_draft_slips(int $runId): void
+{
+    $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
+    if (!$run) return;
+    $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave')")->fetchAll();
+    foreach ($employees as $emp) {
+        $v = payroll_build_slip_values($run, $emp, $runId);
+        if ($v['existing_slip_id']) continue; // slip already exists (e.g. bonus added)
+        db()->prepare(
+            "INSERT INTO fin_payslips (
+                payroll_run_id, employee_id, base_salary, daily_rate, days_present,
+                gross_pay, allowances, tax_amount, pension_employee, pension_employer,
+                deductions, net_pay, total_paid, remaining_balance
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?)"
+        )->execute([
+            $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
+            $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
+            $v['deductions'], $v['net_pay'], $v['net_pay']
+        ]);
+    }
+}
+
 function payroll_finalize(int $runId): void
 {
     $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
@@ -1812,67 +1947,24 @@ function payroll_finalize(int $runId): void
     try {
         $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave')")->fetchAll();
         foreach ($employees as $emp) {
-            $baseSalary = (float) ($emp['base_salary'] ?? 0);
-            $dailyRate = round($baseSalary / 30.0, 2);
-            $empType = $emp['employment_type'] ?? 'permanent';
+            // Shared computation (tax 979/2016, pension 715/2011, absence
+            // deduction, preserved allowances) — the same values a draft
+            // preview shows, so Finalize never surprises the reviewer.
+            $v = payroll_build_slip_values($run, $emp, $runId);
 
-            // Detailed attendance summary for the period
-            $stmtAtt = db()->prepare(
-                "SELECT 
-                    SUM(status = 'present') AS present_cnt,
-                    SUM(status = 'half_day') AS half_cnt,
-                    SUM(status IN ('on_leave', 'leave')) AS leave_cnt,
-                    SUM(status = 'absent') AS absent_cnt
-                 FROM attendance 
-                 WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?"
-            );
-            $stmtAtt->execute([$emp['id'], $run['period_start'], $run['period_end']]);
-            $att = $stmtAtt->fetch();
-
-            $presentCnt = (int)($att['present_cnt'] ?? 0);
-            $halfCnt    = (int)($att['half_cnt'] ?? 0);
-            $leaveCnt   = (int)($att['leave_cnt'] ?? 0);
-            $absentCnt  = (int)($att['absent_cnt'] ?? 0);
-
-            // a) Unpaid Absence Deduction (absent + 0.5 for half_day, excluding paid leave)
-            $unpaidAbsentDays = (float)$absentCnt + ((float)$halfCnt * 0.5);
-            $absenceDeduction = round(($baseSalary / 30.0) * $unpaidAbsentDays, 2);
-            $earnedBasic = max(0.0, round($baseSalary - $absenceDeduction, 2));
-
-            // b) Pension (7% Employee, 11% Employer) strictly on baseSalary / earnedBasic, NEVER on bonuses
-            $pension = payroll_calculate_pension($earnedBasic, $empType);
-            $pensionEmp = $pension['employee'];
-            $pensionOrg = $pension['employer'];
-
-            // c) Taxable Gross Income = earnedBasic + taxable allowances + bonuses (0 at creation)
-            $taxableGross = $earnedBasic;
-
-            // d) Ethiopian Income Tax Brackets (Proclamation 979/2016)
-            $taxAmount = payroll_calculate_tax($taxableGross);
-
-            // e) Net Pay
-            $grossPay = $earnedBasic;
-            $totalDeductions = round($taxAmount + $pensionEmp, 2);
-            $netPay = max(0.0, round($grossPay - $totalDeductions, 2));
-            $daysWorked = $presentCnt + $leaveCnt + ($halfCnt * 0.5);
-
-            $chkSlip = db()->prepare("SELECT id FROM fin_payslips WHERE payroll_run_id = ? AND employee_id = ?");
-            $chkSlip->execute([$runId, $emp['id']]);
-            $existingSlipId = $chkSlip->fetchColumn();
-
-            if ($existingSlipId) {
+            if ($v['existing_slip_id']) {
                 db()->prepare("
                     UPDATE fin_payslips SET
                         base_salary = ?, daily_rate = ?, days_present = ?,
-                        gross_pay = ?, allowances = 0.00, tax_amount = ?,
+                        gross_pay = ?, allowances = ?, tax_amount = ?,
                         pension_employee = ?, pension_employer = ?, deductions = ?,
                         net_pay = ?, remaining_balance = ?
                     WHERE id = ?
                 ")->execute([
-                    $baseSalary, $dailyRate, $daysWorked,
-                    $grossPay, $taxAmount,
-                    $pensionEmp, $pensionOrg, $totalDeductions,
-                    $netPay, $netPay, $existingSlipId
+                    $v['base_salary'], $v['daily_rate'], $v['days_present'],
+                    $v['gross_pay'], $v['allowances'], $v['tax_amount'],
+                    $v['pension_employee'], $v['pension_employer'], $v['deductions'],
+                    $v['net_pay'], $v['net_pay'], $v['existing_slip_id']
                 ]);
             } else {
                 db()->prepare(
@@ -1880,11 +1972,11 @@ function payroll_finalize(int $runId): void
                         payroll_run_id, employee_id, base_salary, daily_rate, days_present,
                         gross_pay, allowances, tax_amount, pension_employee, pension_employer,
                         deductions, net_pay, total_paid, remaining_balance
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, 0.00, ?)"
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?)"
                 )->execute([
-                    $runId, $emp['id'], $baseSalary, $dailyRate, $daysWorked,
-                    $grossPay, $taxAmount, $pensionEmp, $pensionOrg,
-                    $totalDeductions, $netPay, $netPay
+                    $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
+                    $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
+                    $v['deductions'], $v['net_pay'], $v['net_pay']
                 ]);
             }
         }
@@ -1914,6 +2006,24 @@ function setting_set(string $key, string $value): void
 {
     db()->prepare("INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)")
         ->execute([$key, $value]);
+}
+
+/**
+ * Reads a site setting for code that runs before a full page context
+ * exists (locale/theme). Returns null when the settings table or the key
+ * is missing instead of throwing, so a fresh/migrating install never
+ * breaks. Result is cached per request.
+ */
+function site_setting(string $key): ?string
+{
+    static $cache = [];
+    if (array_key_exists($key, $cache)) return $cache[$key];
+    try {
+        $cache[$key] = setting_get($key);
+    } catch (Throwable) {
+        $cache[$key] = null;
+    }
+    return $cache[$key];
 }
 
 /* ===================== FISH FARM (SAD section 5.3) ===================== */
@@ -2855,7 +2965,11 @@ const SUPPORTED_LOCALES = ['en' => 'English', 'am' => 'አማርኛ (Amharic)'];
 function current_locale(): string
 {
     $user = current_user();
-    $locale = $user['locale'] ?? ($_SESSION['guest_locale'] ?? 'en');
+    // Precedence: explicit user preference -> guest choice (?lang=) ->
+    // site default_locale setting -> English. (Audit 2026-11-15: the
+    // setting was write-only; it is now the fallback for anyone without
+    // an explicit preference.)
+    $locale = $user['locale'] ?? ($_SESSION['guest_locale'] ?? site_setting('default_locale') ?? 'en');
     return array_key_exists($locale, SUPPORTED_LOCALES) ? $locale : 'en';
 }
 
@@ -2879,8 +2993,16 @@ function t(string $key, ?string $fallback = null): string
         $pathEn = __DIR__ . '/lang/en.php';
         $cache['en'] = file_exists($pathEn) ? require $pathEn : [];
     }
+    if (!isset($cache['am'])) {
+        $pathAm = __DIR__ . '/lang/am.php';
+        $cache['am'] = file_exists($pathAm) ? require $pathAm : [];
+    }
 
-    return $cache[$locale][$key] ?? $cache['en'][$key] ?? $fallback ?? $key;
+    // Fallback chain: active locale -> English -> Amharic -> explicit
+    // fallback -> raw key. 121 keys exist only in am.php, so a missing
+    // English translation now shows the Amharic string instead of the
+    // raw key (audit 2026-11-15).
+    return $cache[$locale][$key] ?? $cache['en'][$key] ?? $cache['am'][$key] ?? $fallback ?? $key;
 }
 
 function set_user_locale(int $userId, string $locale): void
@@ -2900,7 +3022,12 @@ function set_user_locale(int $userId, string $locale): void
 function current_theme(): string
 {
     $user = current_user();
-    $theme = $user['theme'] ?? ($_SESSION['guest_theme'] ?? 'light');
+    // Precedence: explicit user preference -> guest choice (?theme=) ->
+    // site default_theme setting -> light. (Audit 2026-11-15: the setting
+    // was write-only. Note: users.theme defaults to 'light' in the DB,
+    // so for logged-in users the setting only governs rows without an
+    // explicit theme; guests always follow it.)
+    $theme = $user['theme'] ?? ($_SESSION['guest_theme'] ?? site_setting('default_theme') ?? 'light');
     return $theme === 'dark' ? 'dark' : 'light';
 }
 
@@ -2915,30 +3042,60 @@ function set_user_theme(int $userId, string $theme): void
 
 /* ===================== DEMO DATA SEEDER (admin-only, idempotent) ===================== */
 
+function seed_demo_data(): array
+{
+    // The whole seed runs in ONE transaction: a failure anywhere rolls
+    // everything back instead of leaving a half-seeded database
+    // (audit 2026-11-15: the old seeder died at the poultry-flock INSERT
+    // and left 11 users + 5 cows + 10 sessions committed, nothing after).
+    $ownsTx = false;
+    if (!db()->inTransaction()) {
+        db()->beginTransaction();
+        $ownsTx = true;
+    }
+    try {
+        $log = seed_demo_data_run();
+        if ($ownsTx && db()->inTransaction()) {
+            db()->commit();
+        }
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) {
+            db()->rollBack();
+        }
+        throw $e;
+    }
+    return $log;
+}
+
 /**
- * Generates realistic sample data across every module so a new install
- * isn't an empty shell. Safe to run more than once — everything checks
- * for existing records first and skips what's already there, so re-running
- * just fills in whatever's still missing rather than creating duplicates.
+ * The actual demo seeding, called inside seed_demo_data()'s transaction.
+ * Safe to run more than once — everything checks for existing records
+ * first and skips what's already there, so re-running just fills in
+ * whatever's still missing rather than creating duplicates.
  *
  * Returns a log of what it did, so the admin page can show a summary.
  */
-function seed_demo_data(): array
+function seed_demo_data_run(): array
 {
     $log = [];
 
     // ---------- Demo user accounts, one per role ----------
+    // Department codes match the 9 departments (MGMT, DAIRY, POULTRY,
+    // FISH, FEED, VET, WH, FIN, HR). There is no separate distribution
+    // department: the distribution officer belongs to WH (Warehouse &
+    // Logistics). The old seeder assigned MGMT to six of these roles
+    // (audit 2026-11-15).
     $demoUsers = [
         ['manager@aleltufarm.com', 'Almaz Girma', 'general_manager', 'MGMT'],
         ['dairy@aleltufarm.com', 'Tesfaye Bekele', 'dairy_manager', 'DAIRY'],
-        ['poultry@aleltufarm.com', 'Hana Worku', 'poultry_manager', 'MGMT'],
-        ['fish@aleltufarm.com', 'Dawit Alemu', 'fish_manager', 'MGMT'],
-        ['feed@aleltufarm.com', 'Selamawit Tadesse', 'feed_production_manager', 'MGMT'],
-        ['vet@aleltufarm.com', 'Dr. Yonas Girma', 'veterinary_officer', 'MGMT'],
+        ['poultry@aleltufarm.com', 'Hana Worku', 'poultry_manager', 'POULTRY'],
+        ['fish@aleltufarm.com', 'Dawit Alemu', 'fish_manager', 'FISH'],
+        ['feed@aleltufarm.com', 'Selamawit Tadesse', 'feed_production_manager', 'FEED'],
+        ['vet@aleltufarm.com', 'Dr. Yonas Girma', 'veterinary_officer', 'VET'],
         ['warehouse@aleltufarm.com', 'Meron Assefa', 'warehouse_keeper', 'WH'],
         ['distribution@aleltufarm.com', 'Getachew Alemu', 'distribution_officer', 'WH'],
-        ['finance@aleltufarm.com', 'Rahel Tesfaye', 'finance_officer', 'MGMT'],
-        ['hr@aleltufarm.com', 'Bethlehem Kebede', 'hr_officer', 'MGMT'],
+        ['finance@aleltufarm.com', 'Rahel Tesfaye', 'finance_officer', 'FIN'],
+        ['hr@aleltufarm.com', 'Bethlehem Kebede', 'hr_officer', 'HR'],
         ['milker@aleltufarm.com', 'Abebe Chala', 'field_worker', 'DAIRY'],
     ];
     $demoPassword = password_hash('Demo@2026', PASSWORD_DEFAULT);
@@ -2952,7 +3109,9 @@ function seed_demo_data(): array
             ->execute([$name, $email, $demoPassword, $roleId, $deptId ?: null]);
         $created++;
     }
-    $log[] = "Users: created {$created} demo accounts (all use password: Demo@2026)";
+    // The demo password value is deliberately NOT printed here (it used to
+    // be). Ask the system administrator for it.
+    $log[] = "Users: created {$created} demo accounts (password: ask the system administrator)";
 
     // ---------- Dairy: cow groups + cows ----------
     $groupId = db()->query("SELECT id FROM dairy_cow_groups WHERE name = 'Milking Herd A'")->fetchColumn();
@@ -3006,7 +3165,9 @@ function seed_demo_data(): array
     }
     $flockId = db()->query("SELECT id FROM poultry_flocks WHERE poultry_house_id = {$houseId} AND status = 'active'")->fetchColumn();
     if (!$flockId) {
-        db()->prepare("INSERT INTO poultry_flocks (poultry_house_id, breed, stocking_date, initial_population, current_count, status) VALUES (?, 'Layer Hybrid', DATE_SUB(CURDATE(), INTERVAL 90 DAY), 1800, 'active')")
+        // 6 columns, 6 values: initial_population AND current_count both
+        // start at 1,800 (the old INSERT had 5 values and always fataled).
+        db()->prepare("INSERT INTO poultry_flocks (poultry_house_id, breed, stocking_date, initial_population, current_count, status) VALUES (?, 'Layer Hybrid', DATE_SUB(CURDATE(), INTERVAL 90 DAY), 1800, 1800, 'active')")
             ->execute([$houseId]);
         $flockId = db()->lastInsertId();
     }
@@ -3044,41 +3205,62 @@ function seed_demo_data(): array
     }
 
     // ---------- Warehouse: real stock so the dashboard/reports aren't empty ----------
-    $milkWh = db()->query("SELECT id FROM wh_warehouses WHERE name = 'Milk Cold Store'")->fetchColumn();
-    $milkItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'MILK-RAW'")->fetchColumn();
-    $feedWh = db()->query("SELECT id FROM wh_warehouses WHERE name = 'Feed Store'")->fetchColumn();
-    $feedItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'FEED-LAYER'")->fetchColumn();
+    // Lookups are tolerant: the live DB uses SKUs like FEED-LAYER-01 and
+    // an Amharic warehouse name, while a fresh install seeds FEED-LAYER /
+    // 'Feed Store'. Try the exact value first, then a prefix match, then
+    // any warehouse at all. If nothing matches, skip with a log line —
+    // never call stock_receive(0, 0, ...) (audit 2026-11-15).
+    $feedWh = db()->query("SELECT id FROM wh_warehouses WHERE name = 'Feed Store'")->fetchColumn()
+        ?: db()->query("SELECT id FROM wh_warehouses ORDER BY id LIMIT 1")->fetchColumn();
+    $feedItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'FEED-LAYER'")->fetchColumn()
+        ?: db()->query("SELECT id FROM wh_stock_items WHERE sku LIKE 'FEED-LAYER%' ORDER BY id LIMIT 1")->fetchColumn();
 
-    $existingFeedStock = stock_current((int) $feedWh, (int) $feedItem);
-    if ($existingFeedStock < 100) {
-        stock_receive((int) $feedWh, (int) $feedItem, 500, 'purchase_order', null, 'externally_purchased');
-        $log[] = 'Warehouse: received 500kg Layer Mash into Feed Store';
-    }
-    // Deliberately set a minimum-stock rule the current level is BELOW, so the
-    // notification bell has something real to show right after seeding.
-    $ruleExists = db()->query("SELECT id FROM wh_minimum_stock_rules WHERE warehouse_id = {$feedWh} AND stock_item_id = {$feedItem}")->fetchColumn();
-    if (!$ruleExists) {
-        db()->prepare("INSERT INTO wh_minimum_stock_rules (warehouse_id, stock_item_id, minimum_threshold) VALUES (?, ?, 1000)")
-            ->execute([$feedWh, $feedItem]);
-        // Trigger the check now so the alert actually fires immediately, not on the next stock movement.
-        check_minimum_stock((int) $feedWh, (int) $feedItem);
-        $log[] = 'Warehouse: set a minimum-stock rule (1000kg) that current stock is below — triggered a real low-stock notification';
+    if ($feedWh && $feedItem) {
+        $existingFeedStock = stock_current((int) $feedWh, (int) $feedItem);
+        if ($existingFeedStock < 100) {
+            stock_receive((int) $feedWh, (int) $feedItem, 500, 'purchase_order', null, 'externally_purchased');
+            $log[] = 'Warehouse: received 500kg Layer Mash into Feed Store';
+        }
+        // Deliberately set a minimum-stock rule the current level is BELOW, so the
+        // notification bell has something real to show right after seeding.
+        $ruleExists = db()->query("SELECT id FROM wh_minimum_stock_rules WHERE warehouse_id = {$feedWh} AND stock_item_id = {$feedItem}")->fetchColumn();
+        if (!$ruleExists) {
+            db()->prepare("INSERT INTO wh_minimum_stock_rules (warehouse_id, stock_item_id, minimum_threshold) VALUES (?, ?, 1000)")
+                ->execute([$feedWh, $feedItem]);
+            // Trigger the check now so the alert actually fires immediately, not on the next stock movement.
+            check_minimum_stock((int) $feedWh, (int) $feedItem);
+            $log[] = 'Warehouse: set a minimum-stock rule (1000kg) that current stock is below — triggered a real low-stock notification';
+        }
+    } else {
+        $log[] = 'Warehouse: skipped stock seeding (no warehouse or FEED-LAYER item found)';
     }
 
-    // ---------- Employees (incl. a driver) ----------
-    $mgmtDept = db()->query("SELECT id FROM departments WHERE code = 'MGMT'")->fetchColumn();
+    // ---------- Employees (linked to their demo users) ----------
+    // The old seeder put every employee in MGMT with no user_id link,
+    // which is why self-service showed the wrong employee (audit
+    // 2026-11-15). Each seeded employee is now linked to its demo user
+    // by email, in the correct department, with a fixed starting salary
+    // (not a random one).
     $employeeSeed = [
-        ['EMP-101', 'Abebe Chala', 'Milker', false],
-        ['EMP-102', 'Getachew Alemu', 'Driver', true],
-        ['EMP-103', 'Meron Assefa', 'Warehouse Assistant', false],
+        // [number, name, title, dept_code, demo_user_email, is_driver, base_salary]
+        ['EMP-101', 'Abebe Chala', 'Milker', 'DAIRY', 'milker@aleltufarm.com', false, 6000],
+        ['EMP-102', 'Getachew Alemu', 'Driver', 'WH', 'distribution@aleltufarm.com', true, 5500],
+        ['EMP-103', 'Meron Assefa', 'Warehouse Assistant', 'WH', 'warehouse@aleltufarm.com', false, 5000],
     ];
     $empCreated = 0;
-    foreach ($employeeSeed as [$num, $name, $title, $isDriver]) {
-        $exists = db()->query("SELECT id FROM employees WHERE employee_number = " . db()->quote($num))->fetchColumn();
-        if (!$exists) {
-            db()->prepare("INSERT INTO employees (department_id, employee_number, full_name, job_title, base_salary, is_driver, status) VALUES (?, ?, ?, ?, ?, ?, 'active')")
-                ->execute([$mgmtDept, $num, $name, $title, mt_rand(4500, 7000), $isDriver ? 1 : 0]);
+    foreach ($employeeSeed as [$num, $name, $title, $deptCode, $userEmail, $isDriver, $salary]) {
+        $deptId = db()->query("SELECT id FROM departments WHERE code = " . db()->quote($deptCode))->fetchColumn();
+        $userId = db()->query("SELECT id FROM users WHERE email = " . db()->quote($userEmail))->fetchColumn();
+        $existing = db()->query("SELECT id, user_id FROM employees WHERE employee_number = " . db()->quote($num))->fetch();
+        if (!$existing) {
+            db()->prepare("INSERT INTO employees (user_id, department_id, employee_number, full_name, job_title, base_salary, is_driver, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')")
+                ->execute([$userId ?: null, $deptId ?: null, $num, $name, $title, $salary, $isDriver ? 1 : 0]);
             $empCreated++;
+        } elseif (empty($existing['user_id']) && $userId) {
+            // Repair rows planted by the old seeder without a link.
+            db()->prepare("UPDATE employees SET user_id = ?, department_id = ? WHERE id = ?")
+                ->execute([$userId, $deptId ?: null, $existing['id']]);
+            $log[] = "Employees: linked {$num} to its demo user";
         }
     }
     $log[] = "Employees: {$empCreated} employees registered (including 1 driver for Distribution)";
@@ -3090,30 +3272,12 @@ function seed_demo_data(): array
         $log[] = 'Distribution: 1 vehicle registered';
     }
 
-    // ---------- Finance: opening cash flow entries + a sample expense ----------
-    $txExists = (int) db()->query("SELECT COUNT(*) FROM fin_transactions")->fetchColumn();
-    if ($txExists === 0) {
-        for ($i = 5; $i >= 0; $i--) {
-            $date = date('Y-m-01', strtotime("-{$i} months"));
-            db()->prepare("INSERT INTO fin_transactions (direction, amount, unit_tag, category, transaction_date, description, recorded_by) VALUES ('inflow', ?, 'general_overhead', 'sale_settlement', ?, 'Monthly POS settlement', 1)")
-                ->execute([mt_rand(40000, 70000), $date]);
-            db()->prepare("INSERT INTO fin_transactions (direction, amount, unit_tag, category, transaction_date, description, recorded_by) VALUES ('outflow', ?, 'general_overhead', 'expense', ?, 'Monthly operating costs', 1)")
-                ->execute([mt_rand(15000, 30000), $date]);
-        }
-        $log[] = 'Finance: 6 months of sample cash flow entries created (for the Reports chart)';
-    }
-    $expenseExists = (int) db()->query("SELECT COUNT(*) FROM fin_expenses")->fetchColumn();
-    if ($expenseExists === 0) {
-        $sampleExpenses = [
-            ['dairy', 'Veterinary supplies', 3200], ['warehouse', 'Fuel', 1800],
-            ['general_overhead', 'Repairs', 950], ['poultry', 'Feed additives', 2100],
-        ];
-        foreach ($sampleExpenses as [$unit, $category, $amount]) {
-            db()->prepare("INSERT INTO fin_expenses (unit_tag, category, amount, expense_date, requested_by, status) VALUES (?, ?, ?, CURDATE(), 1, 'approved')")
-                ->execute([$unit, $category, $amount]);
-        }
-        $log[] = 'Finance: 4 sample approved expenses created (for the Reports chart)';
-    }
+    // ---------- Finance: deliberately NOT seeded ----------
+    // The old seeder invented 6 months of random cash-flow entries and
+    // 4 pre-approved sample expenses. Demo data must not invent finance
+    // numbers (audit 2026-11-15): a finance ledger must only ever hold
+    // real transactions, so this section creates nothing.
+    $log[] = 'Finance: no sample ledger entries created (demo data must not invent finance numbers)';
 
     return $log;
 }
@@ -4115,13 +4279,77 @@ function require_permission(string $module, string $actionCode): void
     }
 }
 
+/* ===================== LOGIN LOCKOUT ===================== */
+// Brute-force protection (audit 2026-11-15, Batch 2): 5 failed password
+// attempts lock an account for 15 minutes, on the web login AND the API
+// login. Columns live in users (migration 014 + schema.sql):
+// failed_login_attempts, locked_until.
+
+function login_is_locked(array $user): bool
+{
+    $lockedUntil = $user['locked_until'] ?? null;
+    if (empty($lockedUntil)) return false;
+    if (strtotime((string)$lockedUntil) > time()) return true;
+    // Lock expired: clear it so the next attempt starts fresh.
+    login_reset_failed_attempts((int)$user['id']);
+    return false;
+}
+
+function login_record_failed_attempt(int $userId): void
+{
+    try {
+        db()->prepare("UPDATE users SET failed_login_attempts = failed_login_attempts + 1 WHERE id = ?")->execute([$userId]);
+        $attempts = (int)db()->query("SELECT failed_login_attempts FROM users WHERE id = " . $userId)->fetchColumn();
+        if ($attempts >= 5) {
+            db()->prepare("UPDATE users SET failed_login_attempts = 0, locked_until = DATE_ADD(NOW(), INTERVAL 15 MINUTE) WHERE id = ?")->execute([$userId]);
+        }
+    } catch (Throwable) {
+        // Never block a login over lockout bookkeeping failing.
+    }
+}
+
+function login_reset_failed_attempts(int $userId): void
+{
+    try {
+        db()->prepare("UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?")->execute([$userId]);
+    } catch (Throwable) {
+    }
+}
+
 /* ===================== API HELPERS ===================== */
+
+/**
+ * CORS for the API (audit 2026-11-15, Batch 2): the API used to answer
+ * Access-Control-Allow-Origin: * on every response. It now echoes the
+ * request Origin ONLY when it is listed in the `api_allowed_origins`
+ * setting (comma-separated origins). Default (empty setting): same-origin
+ * only — no ACAO header is sent, so browsers block cross-origin calls.
+ * Safe for every caller that exists today: the web UI uses same-origin
+ * session auth, the only documented future client is a native Flutter
+ * app (CORS does not apply to native apps), and no in-repo code calls
+ * the API cross-origin. A future Flutter-web deployment must add its
+ * origin to the setting.
+ */
+function api_cors_headers(): void
+{
+    $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+    if ($origin === '') return;
+    try {
+        $allowed = array_filter(array_map('trim', explode(',', (string)(setting_get('api_allowed_origins') ?? ''))));
+    } catch (Throwable) {
+        $allowed = [];
+    }
+    if (in_array($origin, $allowed, true)) {
+        header('Access-Control-Allow-Origin: ' . $origin);
+        header('Vary: Origin');
+    }
+}
 
 function api_json(mixed $data, int $status = 200): never
 {
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
-    header('Access-Control-Allow-Origin: *');
+    api_cors_headers();
     header('Access-Control-Allow-Headers: Authorization, Content-Type');
     echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
     exit;
@@ -4145,10 +4373,18 @@ function api_require_auth(): array
         return $user;
     }
     $token = $m[1];
-    $stmt = db()->prepare("SELECT u.*, r.name AS role FROM users u JOIN roles r ON r.id = u.role_id WHERE u.api_token = ? AND u.is_active = 1");
+    $stmt = db()->prepare("SELECT u.*, r.name AS role, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.api_token = ? AND u.is_active = 1 AND (u.api_token_expires_at IS NULL OR u.api_token_expires_at > NOW())");
     $stmt->execute([$token]);
     $user = $stmt->fetch();
     if (!$user) api_error('Invalid or expired token', 401);
+    // Make Bearer callers visible to has_permission(), which reads the
+    // session user: store a sanitised copy of the token user in the
+    // session (same fields attempt_login() stores). The token itself,
+    // the password hash and the 2FA secret never enter the session.
+    require_once __DIR__ . '/auth.php';
+    if (session_status() === PHP_SESSION_NONE) session_start();
+    unset($user['password'], $user['api_token'], $user['api_token_expires_at'], $user['two_factor_secret']);
+    $_SESSION['user'] = $user;
     return $user;
 }
 
@@ -4179,21 +4415,24 @@ function notify_role(string $roleSlug, string $title, string $message, string $u
 // ─── Audit Log ─────────────────────────────────────────────────────────────
 /**
  * Record an audit trail entry.
- * Table: audit_log (id, user_id, module, action, table_name, record_id, details, ip, created_at)
+ * Table: audit_log (id, user_id, module, action, record_table, record_id, details, ip_address, created_at)
  * If the table doesn't exist yet, silently skips — never crashes the caller.
  */
-function log_activity(string $module, string $action, string $tableName, int $recordId = 0, string $details = ''): void
+function log_activity(string $module, string $action, string $tableName, int $recordId = 0, string $details = '', ?int $actorId = null): void
 {
     try {
-        $userId = (int)($_SESSION['user']['id'] ?? $_SESSION['user_id'] ?? 0);
+        $cu = (function_exists('current_user') ? current_user() : null);
+        $userId = $actorId ?? (int)($cu['id'] ?? $_SESSION['user_id'] ?? 0);
         $ip = $_SERVER['REMOTE_ADDR'] ?? 'cli';
         $stmt = db()->prepare(
             "INSERT INTO audit_log (user_id, module, action, record_table, record_id, details, ip_address, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, NOW())"
         );
         $stmt->execute([$userId ?: null, $module, $action, $tableName, $recordId, $details, $ip]);
-    } catch (Throwable) {
-        // Table may not exist or session may not be active — never crash the caller
+    } catch (Throwable $e) {
+        // Table may not exist or session may not be active — never crash the caller,
+        // but do not swallow the failure silently either.
+        error_log('log_activity failed (' . $module . '/' . $action . '): ' . $e->getMessage());
     }
 }
 
@@ -4671,7 +4910,7 @@ function cow_financial_summary(int $cowId): array
     if (($cow['lifecycle_status'] ?? '') === 'sold') {
         $salePrice = (float)($cow['sale_price'] ?? 0.0);
         if ($salePrice <= 0) {
-            $stEx = db()->prepare("SELECT COALESCE(sale_price, 0) FROM dairy_cow_exit_records WHERE cow_id = ? AND exit_type IN ('sale','sold') ORDER BY id DESC LIMIT 1");
+            $stEx = db()->prepare("SELECT COALESCE(sale_price, 0) FROM dairy_cow_exit_records WHERE cow_id = ? AND exit_type = 'sale' ORDER BY id DESC LIMIT 1");
             $stEx->execute([$cowId]);
             $salePrice = (float)$stEx->fetchColumn();
         }
@@ -4950,15 +5189,41 @@ function finance_department_profitability(?string $startDate = null, ?string $en
         $expStmt->execute([$key, $startDate, $endDate]);
         $directExpRows = $expStmt->fetchAll(PDO::FETCH_ASSOC);
 
+        // 2026-11-28 (error-hunt): fin_expenses carries withdrawal_type.
+        // Only 'operating_expense' rows are operating costs. Non-owner
+        // withdrawals (holiday gifts, protocol, guest food) still count as
+        // department costs but are tracked separately; owner_drawing is
+        // equity — never a cost — and is listed as a memo only.
         $directExp = 0.0;
+        $withdrawalExp = 0.0;
         foreach ($directExpRows as $de) {
             $amt = (float)$de['amount'];
-            $directExp += $amt;
+            $wt = $de['withdrawal_type'] ?: 'operating_expense';
+            if ($wt === 'owner_drawing') {
+                $breakdown['owner_drawings'][] = [
+                    'id'              => $de['id'],
+                    'date'            => $de['expense_date'],
+                    'category'        => $de['category'],
+                    'withdrawal_type' => $wt,
+                    'recipient'       => $de['recipient_name'] ?: '—',
+                    'description'     => $de['description'] ?: $de['category'],
+                    'bank_name'       => $de['bank_name'] ?: 'ዋና ካዝና',
+                    'amount'          => $amt,
+                    'status'          => 'memo — not counted as cost',
+                    'source'          => 'fin_expenses',
+                ];
+                continue;
+            }
+            if ($wt !== 'operating_expense') {
+                $withdrawalExp += $amt;
+            } else {
+                $directExp += $amt;
+            }
             $breakdown['expenses'][] = [
                 'id'              => $de['id'],
                 'date'            => $de['expense_date'],
                 'category'        => $de['category'],
-                'withdrawal_type' => $de['withdrawal_type'] ?: 'operating_expense',
+                'withdrawal_type' => $wt,
                 'recipient'       => $de['recipient_name'] ?: '—',
                 'description'     => $de['description'] ?: $de['category'],
                 'bank_name'       => $de['bank_name'] ?: 'ዋና ካዝና',
@@ -4967,6 +5232,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
                 'source'          => 'fin_expenses',
             ];
         }
+        $deptExp = $directExp + $withdrawalExp;
 
         // 4. Outflow transactions from fin_transactions (purchases, payments)
         $txOutflowStmt = db()->prepare(
@@ -4985,7 +5251,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
             $amt = (float)$to['amount'];
             $txOutflow += $amt;
             // Only add if not duplicate category from direct expenses
-            if ($directExp == 0 || $key === 'warehouse' || $key === 'distribution') {
+            if ($deptExp == 0 || $key === 'warehouse' || $key === 'distribution') {
                 $breakdown['expenses'][] = [
                     'id'          => $to['id'],
                     'date'        => $to['transaction_date'],
@@ -4999,7 +5265,8 @@ function finance_department_profitability(?string $startDate = null, ?string $en
         }
 
         // Use the larger of direct expenses or transaction outflows for that unit
-        $unitOperationalCost = ($directExp > 0 && ($key !== 'warehouse' && $key !== 'distribution')) ? $directExp : max($directExp, $txOutflow);
+        // ($deptExp = operating expenses + non-owner withdrawals; owner drawings excluded)
+        $unitOperationalCost = ($deptExp > 0 && ($key !== 'warehouse' && $key !== 'distribution')) ? $deptExp : max($deptExp, $txOutflow);
 
         // 5. Veterinary health & vaccination record costs (assigned to veterinary or unit)
         $vetRecordCost = 0.0;
@@ -5046,11 +5313,18 @@ function finance_department_profitability(?string $startDate = null, ?string $en
         // 6. Enterprise Payroll allocation (General Overhead or by employee department)
         $payrollExp = 0.0;
         if ($key === 'general_overhead') {
+            // 2026-11-28 (error-hunt): payroll cost was SUM(net_pay + allowances),
+            // but net_pay ALREADY includes allowances (gross = earnedBasic +
+            // allowances; net = gross - tax - pensionEmp), so every allowance
+            // was counted TWICE — on the Oct 31 data that overstated the
+            // expense by 24,800 ETB. True staff cost = gross pay + the 11%
+            // employer pension. Only FINALIZED runs count: draft runs must
+            // never reach the P&L (their slips are only previews).
             $payrollStmt = db()->prepare(
-                "SELECT pr.id, pr.period_start, pr.period_end, COUNT(ps.id) as staff_count, COALESCE(SUM(ps.net_pay + ps.allowances), 0) as total_payroll
+                "SELECT pr.id, pr.period_start, pr.period_end, COUNT(ps.id) as staff_count, COALESCE(SUM(ps.gross_pay + ps.pension_employer), 0) as total_payroll
                  FROM fin_payroll_runs pr
                  JOIN fin_payslips ps ON ps.payroll_run_id = pr.id
-                 WHERE pr.period_start BETWEEN ? AND ? OR pr.period_end BETWEEN ? AND ?
+                 WHERE pr.status = 'finalized' AND (pr.period_start BETWEEN ? AND ? OR pr.period_end BETWEEN ? AND ?)
                  GROUP BY pr.id"
             );
             $payrollStmt->execute([$startDate, $endDate, $startDate, $endDate]);

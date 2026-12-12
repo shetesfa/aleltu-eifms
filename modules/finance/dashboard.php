@@ -5,6 +5,11 @@ require_role(['general_manager', 'finance_officer', 'super_admin']);
 require_once __DIR__ . '/../../includes/header.php';
 
 // ── Core finance data ────────────────────────────────────────────────────────
+// 2026-11-28: if ANY data call below fails (e.g. a missing table/column on
+// the live database), show the real error on the page instead of dying
+// white. A visible error beats a silent blank page.
+$pageError = null;
+try {
 $cash       = finance_cash_position();
 $byMethod   = finance_balance_by_method();
 $receivable = finance_receivables_summary();
@@ -66,6 +71,24 @@ foreach ($unitCostRows as $r) {
 }
 // Special withdrawals (Holiday gifts, admin protocol, food, drawings)
 $specialGifts = (float)db()->query("SELECT COALESCE(SUM(amount), 0) FROM fin_expenses WHERE withdrawal_type IN ('holiday_gift', 'admin_protocol', 'food_withdrawal', 'owner_drawing', 'cash_withdrawal') AND status IN ('approved','paid')")->fetchColumn();
+} catch (Throwable $e) {
+    // A data call failed: keep the page rendering (heading, KPIs at zero)
+    // and show the exact error instead of a white page.
+    $pageError = get_class($e) . ': ' . $e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine();
+    error_log('finance dashboard data error: ' . $pageError);
+    $cash         = ['opening' => 0.0, 'inflow' => 0.0, 'outflow' => 0.0, 'balance' => 0.0];
+    $byMethod     = ['bank' => 0.0, 'cash' => 0.0, 'mobile' => 0.0, '_accounts' => []];
+    $receivable   = ['total_receivable' => 0.0];
+    $payable      = ['total_payable' => 0.0];
+    $inventory    = ['total_inventory_value' => 0.0];
+    $revenue      = ['total_revenue' => 0.0, 'cash_collected' => 0.0, 'outstanding' => 0.0];
+    $monthRevenue = $revenue;
+    $totalMoney   = 0.0;
+    $netPosition  = 0.0;
+    $ytdProfit    = 0.0;
+    $unitCosts    = [];
+    $specialGifts = 0.0;
+}
 ?>
 
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;flex-wrap:wrap;gap:10px">
@@ -88,6 +111,14 @@ $specialGifts = (float)db()->query("SELECT COALESCE(SUM(amount), 0) FROM fin_exp
         <a href="<?= BASE_URL ?>/modules/finance/payroll.php" class="btn secondary">💳 <?= current_locale()==='am'?'ደሞዝ':'Payroll' ?></a>
     </div>
 </div>
+
+<?php if (!empty($pageError)): ?>
+<div style="background:#ffebee;border-left:5px solid #b3261e;border-radius:6px;padding:12px 18px;margin-bottom:18px">
+    <strong>⚠️ The finance data could not be loaded.</strong>
+    <p style="margin:4px 0 0;word-break:break-word"><?= h($pageError) ?></p>
+    <p style="margin:4px 0 0;font-size:12px">Show this message to the developer — it names the exact database problem.</p>
+</div>
+<?php endif; ?>
 
 <?php if ($netPosition < 0): ?>
 <div style="background:#ffebee;border-left:5px solid #b3261e;border-radius:6px;padding:12px 18px;margin-bottom:18px">

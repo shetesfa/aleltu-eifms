@@ -13,6 +13,111 @@
 
 SET NAMES utf8mb4;
 
+-- 0. Self-sufficiency (fix 2026-11-28): this migration used to fail when run
+--    before migration v6, because section 1 creates an index on
+--    dist_dispatch_payments (v6 creates that table) and Rule 3 reads
+--    dist_shops (no sql/ file created it). Create all three up front so
+--    011 works in ANY order. CREATE IF NOT EXISTS: no-op when already there.
+--    Rule 1 below also reads dist_dispatches.total_price, a v6 column, so
+--    the v6 dispatch columns are added here too (all IF NOT EXISTS).
+ALTER TABLE `dist_dispatches`
+    ADD COLUMN IF NOT EXISTS `driver_name` VARCHAR(150) NULL,
+    ADD COLUMN IF NOT EXISTS `unit_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    ADD COLUMN IF NOT EXISTS `total_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+    ADD COLUMN IF NOT EXISTS `amount_paid` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+    ADD COLUMN IF NOT EXISTS `payment_status` ENUM('unpaid','partial','paid') NOT NULL DEFAULT 'unpaid',
+    ADD COLUMN IF NOT EXISTS `payment_notes` TEXT NULL;
+CREATE TABLE IF NOT EXISTS `dist_shops` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `shop_name` varchar(150) NOT NULL,
+  `manager_name` varchar(150) NOT NULL,
+  `phone` varchar(50) DEFAULT NULL,
+  `address` varchar(200) DEFAULT NULL,
+  `created_at` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS `emp_status_logs` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `employee_id` int(11) NOT NULL,
+  `old_status` varchar(50) NOT NULL,
+  `new_status` varchar(50) NOT NULL,
+  `reason` varchar(255) NOT NULL,
+  `changed_by` int(11) NOT NULL,
+  `created_at` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `employee_id` (`employee_id`),
+  KEY `changed_by` (`changed_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS `wh_store_receiving` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `dispatch_code` varchar(50) NOT NULL,
+  `source_type` enum('dairy','poultry','fish','feed_production','purchase') NOT NULL,
+  `source_reference` varchar(100) DEFAULT NULL,
+  `material_request_id` int(11) DEFAULT NULL,
+  `warehouse_id` int(11) NOT NULL,
+  `stock_item_id` int(11) NOT NULL,
+  `sent_quantity` decimal(12,2) NOT NULL,
+  `received_quantity` decimal(12,2) DEFAULT NULL,
+  `variance_quantity` decimal(12,2) GENERATED ALWAYS AS (`sent_quantity` - coalesce(`received_quantity`,0)) STORED,
+  `variance_reason` varchar(255) DEFAULT NULL,
+  `status` enum('pending_receipt','stored','sent_to_department','received_full','received_variance','rejected') NOT NULL DEFAULT 'pending_receipt',
+  `sent_by` int(11) NOT NULL,
+  `sent_at` datetime NOT NULL DEFAULT current_timestamp(),
+  `received_by` int(11) DEFAULT NULL,
+  `received_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `dispatch_code` (`dispatch_code`),
+  KEY `warehouse_id` (`warehouse_id`),
+  KEY `stock_item_id` (`stock_item_id`),
+  KEY `sent_by` (`sent_by`),
+  KEY `received_by` (`received_by`),
+  KEY `idx_an_recv_src_sent` (`source_type`,`sent_at`),
+  CONSTRAINT `wh_store_receiving_ibfk_1` FOREIGN KEY (`warehouse_id`) REFERENCES `wh_warehouses` (`id`),
+  CONSTRAINT `wh_store_receiving_ibfk_2` FOREIGN KEY (`stock_item_id`) REFERENCES `wh_stock_items` (`id`),
+  CONSTRAINT `wh_store_receiving_ibfk_3` FOREIGN KEY (`sent_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `wh_store_receiving_ibfk_4` FOREIGN KEY (`received_by`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS `wh_stock_adjustments` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `warehouse_id` int(11) NOT NULL,
+  `stock_item_id` int(11) NOT NULL,
+  `stock_batch_id` int(11) DEFAULT NULL,
+  `adjustment_type` enum('increase','decrease') NOT NULL,
+  `quantity` decimal(12,2) NOT NULL,
+  `reason` varchar(255) NOT NULL,
+  `adjusted_by` int(11) NOT NULL,
+  `status` enum('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+  `approved_by` int(11) DEFAULT NULL,
+  `approved_at` datetime DEFAULT NULL,
+  `rejection_reason` text DEFAULT NULL,
+  `created_at` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `warehouse_id` (`warehouse_id`),
+  KEY `stock_item_id` (`stock_item_id`),
+  KEY `adjusted_by` (`adjusted_by`),
+  KEY `idx_an_adj_date_type` (`created_at`,`adjustment_type`),
+  KEY `fk_stock_adj_approver` (`approved_by`),
+  CONSTRAINT `fk_stock_adj_approver` FOREIGN KEY (`approved_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS `dist_dispatch_payments` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `dispatch_id` int(11) NOT NULL,
+  `amount` decimal(14,2) NOT NULL,
+  `payment_method` varchar(30) NOT NULL DEFAULT 'cash',
+  `bank_account_id` int(11) DEFAULT NULL,
+  `reference_no` varchar(100) DEFAULT NULL,
+  `notes` text DEFAULT NULL,
+  `received_by` int(11) NOT NULL,
+  `created_at` datetime DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `idx_dispatch` (`dispatch_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+
 -- ---------------------------------------------------------------------------
 -- 1. Indexes so period/unit reports use index range scans instead of full scans
 --    (names start with idx_an_ so they are easy to find / drop later)
@@ -57,8 +162,7 @@ CREATE INDEX IF NOT EXISTS idx_an_pr_status_end    ON fin_payroll_runs         (
 -- ---------------------------------------------------------------------------
 ALTER TABLE dist_dispatches
     ADD COLUMN IF NOT EXISTS sale_channel ENUM('direct_sale','shop_transfer','internal_use') NULL DEFAULT NULL
-        COMMENT 'direct_sale=outside buyer; shop_transfer=to company shop; internal_use=gift/protocol/food at price 0'
-        AFTER payment_notes;
+        COMMENT 'direct_sale=outside buyer; shop_transfer=to company shop; internal_use=gift/protocol/food at price 0';
 
 CREATE INDEX IF NOT EXISTS idx_an_disp_channel ON dist_dispatches (sale_channel);
 
