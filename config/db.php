@@ -59,8 +59,15 @@ function db(): PDO
     static $pdo = null;
     if ($pdo === null) {
         try {
+            $dbHost = DB_HOST;
+            $dbPort = null;
+            if (preg_match('/^(.+):(\d+)$/', (string)DB_HOST, $m)) {
+                $dbHost = $m[1];
+                $dbPort = $m[2];
+            }
+            $dsn = "mysql:host=" . $dbHost . ($dbPort ? ";port=" . $dbPort : "") . ";dbname=" . DB_NAME . ";charset=utf8mb4";
             $pdo = new PDO(
-                "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=utf8mb4",
+                $dsn,
                 DB_USER,
                 DB_PASS,
                 [
