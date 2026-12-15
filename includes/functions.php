@@ -2594,9 +2594,22 @@ function vet_clear_quarantine(int $incidentId): void
         db()->prepare("UPDATE vet_disease_incidents SET quarantine_cleared_date = CURDATE() WHERE id = ?")->execute([$incidentId]);
 
         if ($incident['subject_type'] === 'poultry_flock') {
-            $houseId = db()->query("SELECT poultry_house_id FROM poultry_flocks WHERE id = " . (int) $incident['subject_id'])->fetchColumn();
+            $hStmt = db()->prepare("SELECT poultry_house_id FROM poultry_flocks WHERE id = ?");
+            $hStmt->execute([(int) $incident['subject_id']]);
+            $houseId = $hStmt->fetchColumn();
             if ($houseId) {
-                db()->prepare("UPDATE poultry_houses SET quarantined = 0 WHERE id = ?")->execute([$houseId]);
+                $remStmt = db()->prepare(
+                    "SELECT COUNT(*) FROM vet_disease_incidents v
+                     JOIN poultry_flocks f ON f.id = v.subject_id
+                     WHERE v.subject_type = 'poultry_flock'
+                       AND f.poultry_house_id = ?
+                       AND v.quarantine_flag = 1
+                       AND v.quarantine_cleared_date IS NULL"
+                );
+                $remStmt->execute([(int) $houseId]);
+                if ((int) $remStmt->fetchColumn() === 0) {
+                    db()->prepare("UPDATE poultry_houses SET quarantined = 0 WHERE id = ?")->execute([(int) $houseId]);
+                }
             }
         }
         db()->commit();
@@ -2644,10 +2657,7 @@ function dispatch_create(?int $vehicleId, ?string $driverName, string $destinati
         $ownsTx = true;
     }
     try {
-        // Issue stock via FIFO inside transaction. If insufficient stock, this throws RuntimeException and rolls back!
-        $issueResult = store_issue_stock($warehouseId, $stockItemId, $quantity, 'distribution', 'dist_dispatches');
-
-        $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
+        $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
         $stmt = db()->prepare(
             "INSERT INTO dist_dispatches 
              (vehicle_id, driver_name, destination_pos_location, shop_id, warehouse_id, stock_item_id, quantity_dispatched, unit_price, total_price, amount_paid, payment_status, planned_dispatch_at, dispatched_at, status, created_by)
@@ -2655,6 +2665,9 @@ function dispatch_create(?int $vehicleId, ?string $driverName, string $destinati
         );
         $stmt->execute([$vehicleId ?: null, $driverName ?: null, $destination, $shopId ?: null, $warehouseId, $stockItemId, $quantity, $unitPrice, $totalPrice, $userId]);
         $id = (int) db()->lastInsertId();
+
+        // Issue stock via FIFO inside transaction with linked dispatch ID; if insufficient stock, rolls back!
+        $issueResult = store_issue_stock($warehouseId, $stockItemId, $quantity, 'distribution', 'dist_dispatches', $id);
         
         if (in_array($saleChannel, ['direct_sale', 'shop_transfer', 'internal_use'], true)) {
             try {
@@ -2715,10 +2728,24 @@ function dispatch_cancel(int $dispatchId, string $reason = 'Cancelled', ?int $ca
         // Update status to cancelled
         db()->prepare("UPDATE dist_dispatches SET status = 'cancelled' WHERE id = ?")->execute([$dispatchId]);
 
-        // Restore stock: insert back as returned batch into wh_stock_batches
-        $partitionCode = db()->query("SELECT partition_code FROM wh_stock_items WHERE id = {$stockItemId}")->fetchColumn() ?: 'finished_products';
+        // Restore stock: insert back as returned batch at original FIFO issue cost (not selling price)
+        $pStmt = db()->prepare("SELECT partition_code FROM wh_stock_items WHERE id = ?");
+        $pStmt->execute([$stockItemId]);
+        $partitionCode = $pStmt->fetchColumn() ?: 'finished_products';
         $batchNo = 'RET-DISP-' . $dispatchId . '-' . date('Ymd');
-        $unitCost = (float)$disp['unit_price'];
+        $costStmt = db()->prepare(
+            "SELECT SUM(ABS(quantity) * COALESCE(unit_cost, 0)) / NULLIF(SUM(ABS(quantity)), 0)
+             FROM wh_stock_movements
+             WHERE reference_type = 'dist_dispatches' AND reference_id = ? AND movement_type = 'issue' AND unit_cost IS NOT NULL"
+        );
+        $costStmt->execute([$dispatchId]);
+        $origCost = $costStmt->fetchColumn();
+        if ($origCost === false || $origCost === null) {
+            $fallbackCost = db()->prepare("SELECT unit_cost FROM wh_stock_batches WHERE stock_item_id = ? AND unit_cost IS NOT NULL ORDER BY received_date DESC, id DESC LIMIT 1");
+            $fallbackCost->execute([$stockItemId]);
+            $origCost = $fallbackCost->fetchColumn();
+        }
+        $unitCost = ($origCost !== false && $origCost !== null) ? (float)$origCost : 0.0;
 
         $batchStmt = db()->prepare(
             "INSERT INTO wh_stock_batches (warehouse_id, partition_code, stock_item_id, batch_number, quantity_on_hand, unit_cost, received_date, source)
@@ -2839,13 +2866,9 @@ function dispatch_record_payment(int $dispatchId, float $amount, string $payment
 
 function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): void
 {
-    $dispatch = db()->query("SELECT * FROM dist_dispatches WHERE id = " . (int) $dispatchId)->fetch();
-    if (!$dispatch || $dispatch['status'] !== 'dispatched') {
-        throw new RuntimeException('This dispatch is not awaiting delivery confirmation.');
+    if ($deliveredQuantity < 0) {
+        throw new InvalidArgumentException('Delivered quantity cannot be negative.');
     }
-
-    $variance = abs($deliveredQuantity - (float) $dispatch['quantity_dispatched']) > 0.01;
-    $status = $variance ? 'partially_delivered' : 'delivered';
 
     $ownsTx = false;
     if (!db()->inTransaction()) {
@@ -2853,11 +2876,23 @@ function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): v
         $ownsTx = true;
     }
     try {
+        $dStmt = db()->prepare("SELECT * FROM dist_dispatches WHERE id = ? FOR UPDATE");
+        $dStmt->execute([$dispatchId]);
+        $dispatch = $dStmt->fetch();
+        if (!$dispatch || $dispatch['status'] !== 'dispatched') {
+            throw new RuntimeException('This dispatch is not awaiting delivery confirmation.');
+        }
+
+        $variance = abs($deliveredQuantity - (float) $dispatch['quantity_dispatched']) > 0.01;
+        $status = $variance ? 'partially_delivered' : 'delivered';
+
         db()->prepare(
             "UPDATE dist_dispatches SET quantity_delivered = ?, variance_flagged = ?, status = ?, confirmed_at = NOW() WHERE id = ?"
         )->execute([$deliveredQuantity, $variance ? 1 : 0, $status, $dispatchId]);
 
-        db()->prepare("UPDATE dist_vehicles SET status = 'available' WHERE id = ?")->execute([$dispatch['vehicle_id']]);
+        if (!empty($dispatch['vehicle_id'])) {
+            db()->prepare("UPDATE dist_vehicles SET status = 'available' WHERE id = ?")->execute([(int)$dispatch['vehicle_id']]);
+        }
 
         if ($variance) {
             db()->prepare("INSERT INTO notifications (module, priority, message) VALUES ('distribution', 'high', ?)")
@@ -4470,11 +4505,14 @@ function api_require_auth(): array
     $stmt->execute([$token]);
     $user = $stmt->fetch();
     if (!$user) api_error('Invalid or expired token', 401);
+    require_once __DIR__ . '/auth.php';
+    if (function_exists('employee_login_blocked') && employee_login_blocked((int)$user['id'])) {
+        api_error('Account is not permitted to access the API', 403);
+    }
     // Make Bearer callers visible to has_permission(), which reads the
     // session user: store a sanitised copy of the token user in the
     // session (same fields attempt_login() stores). The token itself,
     // the password hash and the 2FA secret never enter the session.
-    require_once __DIR__ . '/auth.php';
     if (session_status() === PHP_SESSION_NONE) session_start();
     unset($user['password'], $user['api_token'], $user['api_token_expires_at'], $user['two_factor_secret']);
     $_SESSION['user'] = $user;
@@ -4618,7 +4656,8 @@ function production_create_batch(array $data, array $inputs, array $outputs, arr
       foreach($outputs as $index => $x) { if((float)$x['quantity']<=0) throw new InvalidArgumentException('Output quantity must be positive.'); $o->execute([$id,(int)$x['stock_item_id'],$x['product_type'],(float)$x['quantity'],$x['unit'],$x['expiry_date'] ?? null,$x['storage_location'] ?? null,(float)$x['allocation_percent']]); $outputIds[$index]=(int)db()->lastInsertId(); }
       $w=db()->prepare("INSERT INTO pr_batch_waste_byproducts (batch_id,entry_type,description,stock_item_id,quantity,unit,notes) VALUES (?, ?, ?, ?, ?, ?, ?)");
       foreach($waste as $x) if((float)$x['quantity']>0) $w->execute([$id,$x['entry_type'],$x['description'],$x['stock_item_id'] ?: null,(float)$x['quantity'],$x['unit'],$x['notes'] ?: null]);
-      foreach($counts as $x) { $out=$outputIds[(int)$x['output_index']] ?? 0; $size=(int)$x['container_size_id']; $cups=(int)$x['cup_count']; if(!$out || $cups<1) continue; $v=(float)$x['volume_ml']; db()->prepare("INSERT INTO pr_batch_container_counts (batch_output_id,container_size_id,cup_count,total_volume_liters) VALUES (?, ?, ?, ?)")->execute([$out,$size,$cups,round($cups*$v/1000,3)]); }
+      $sizeLookup = db()->prepare("SELECT volume_ml FROM pr_container_sizes WHERE id = ?");
+      foreach($counts as $x) { $out=$outputIds[(int)$x['output_index']] ?? 0; $size=(int)$x['container_size_id']; $cups=(int)$x['cup_count']; if(!$out || $size<=0 || $cups<1) continue; $sizeLookup->execute([$size]); $v=(float)($sizeLookup->fetchColumn() ?: 0); if($v<=0) continue; db()->prepare("INSERT INTO pr_batch_container_counts (batch_output_id,container_size_id,cup_count,total_volume_liters) VALUES (?, ?, ?, ?)")->execute([$out,$size,$cups,round($cups*$v/1000,3)]); }
       production_audit('production_batch',$id,'created',$code); db()->commit(); return $id;
     } catch(Throwable $e) { if(db()->inTransaction())db()->rollBack(); throw $e; }
 }
@@ -5537,32 +5576,47 @@ function feed_formula_create(array $data, array $ingredients): int
         $costPerKg += $pct * $unitCost;
     }
 
-    $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
-    $stmt = db()->prepare(
-        "INSERT INTO feed_formulas (name, code, target_animal, description, cost_per_kg, created_by)
-         VALUES (?, ?, ?, ?, ?, ?)"
-    );
-    $stmt->execute([
-        $data['name'],
-        $data['code'],
-        $data['target_animal'] ?? 'general',
-        $data['description'] ?? null,
-        $costPerKg,
-        $userId
-    ]);
-    $formulaId = (int) db()->lastInsertId();
-
-    $ingStmt = db()->prepare(
-        "INSERT INTO feed_formula_ingredients (formula_id, stock_item_id, percentage, notes)
-         VALUES (?, ?, ?, ?)"
-    );
-    foreach ($ingredients as $ing) {
-        $ingStmt->execute([
-            $formulaId,
-            (int)$ing['stock_item_id'],
-            (float)$ing['percentage'],
-            $ing['notes'] ?? null
+    $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+    $ownsTx = false;
+    if (!db()->inTransaction()) {
+        db()->beginTransaction();
+        $ownsTx = true;
+    }
+    try {
+        $stmt = db()->prepare(
+            "INSERT INTO feed_formulas (name, code, target_animal, description, cost_per_kg, created_by)
+             VALUES (?, ?, ?, ?, ?, ?)"
+        );
+        $stmt->execute([
+            $data['name'],
+            $data['code'],
+            $data['target_animal'] ?? 'general',
+            $data['description'] ?? null,
+            $costPerKg,
+            $userId
         ]);
+        $formulaId = (int) db()->lastInsertId();
+
+        $ingStmt = db()->prepare(
+            "INSERT INTO feed_formula_ingredients (formula_id, stock_item_id, percentage, notes)
+             VALUES (?, ?, ?, ?)"
+        );
+        foreach ($ingredients as $ing) {
+            $ingStmt->execute([
+                $formulaId,
+                (int)$ing['stock_item_id'],
+                (float)$ing['percentage'],
+                $ing['notes'] ?? null
+            ]);
+        }
+        if ($ownsTx && db()->inTransaction()) {
+            db()->commit();
+        }
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) {
+            db()->rollBack();
+        }
+        throw $e;
     }
 
     log_activity('feed_production', 'create', 'feed_formulas', $formulaId, "Created feed formula: {$data['name']} ({$data['code']})");

@@ -28,7 +28,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $selectedShopId = (int)($_POST['shop_id'] ?? 0);
                 if ($selectedShopId > 0) {
-                    $shop = db()->query("SELECT * FROM dist_shops WHERE id = {$selectedShopId}")->fetch();
+                    $shopStmt = db()->prepare("SELECT * FROM dist_shops WHERE id = ?");
+                    $shopStmt->execute([$selectedShopId]);
+                    $shop = $shopStmt->fetch();
+                    if (!$shop) {
+                        throw new InvalidArgumentException(current_locale() === 'am' ? 'የተመረጠው ሱቅ በሲስተሙ አልተገኘም' : 'Selected shop not found.');
+                    }
                     $shopId = (int)$shop['id'];
                     $shopName = $shop['shop_name'] ?? 'የድርጅቱ ሱቅ';
                     $managerName = $shop['manager_name'] ?? 'ተረካቢ ኃላፊ';
@@ -129,11 +134,13 @@ $dispatches = db()->query(
             <?= current_locale() === 'am' ? 'ከመጋዘን ወደ ቅርንጫፍ መሸጫ ሱቆች ወይም ለቀጥታ ገዢዎች የተላኩ ምርቶች መዝገብ። (የክፍያ አሰባሰብ በፋይናንስ ገጽ ይከናወናል)' : 'Dispatch farm products to branch shops or direct buyers.' ?>
         </p>
     </div>
+    <?php if (has_role(['super_admin', 'general_manager', 'finance_officer'])): ?>
     <div style="display:flex;gap:8px">
         <a href="<?= BASE_URL ?>/modules/finance/sales_payments.php" class="btn" style="background:#1b5e20;color:#fff">
             💰 <?= current_locale() === 'am' ? 'ወደ ፋይናንስ ሽያጭና ክፍያ መቀበያ' : 'Go to Finance Sales Payments' ?> &rarr;
         </a>
     </div>
+    <?php endif; ?>
 </div>
 
 <div class="card" style="max-width:700px;margin-bottom:24px">

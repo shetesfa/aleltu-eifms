@@ -19,6 +19,7 @@ if (!$plot) {
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
+    require_role(['super_admin', 'general_manager', 'feed_production_manager']);
     try {
         if (isset($_POST['plant'])) {
             feed_plant($plotId, $_POST['crop_type'], $_POST['planting_date'], null);

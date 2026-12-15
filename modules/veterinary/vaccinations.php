@@ -5,6 +5,7 @@ require_role(['super_admin', 'general_manager', 'veterinary_officer', 'dairy_man
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
+    require_role(['super_admin', 'general_manager', 'veterinary_officer']);
     try {
         if (isset($_POST['administer_id'])) {
             $vacId = (int) $_POST['administer_id'];
@@ -21,9 +22,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      notes = COALESCE(NULLIF(?, ''), notes), 
                      photo_path = COALESCE(?, photo_path), 
                      vet_id = ? 
-                 WHERE id = ?"
+                 WHERE id = ? AND status = 'scheduled'"
             );
             $stmt->execute([$batchNo, $dosage, $notes, $photoPath, current_user()['id'], $vacId]);
+            if ($stmt->rowCount() !== 1) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ይህ ክትባት ቀድሞ ተሰጥቷል ወይም አልተገኘም።' : 'Vaccination record not found or already administered.');
+            }
             flash(current_locale() === 'am' ? '✓ ክትባቱ በተሳካ ሁኔታ ተሰጥቶ ተመዝግቧል።' : 'Vaccination marked as administered.');
         } else {
             $sType = $_POST['subject_type'];

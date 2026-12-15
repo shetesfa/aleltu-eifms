@@ -11,14 +11,21 @@ $userId = (int)$user['id'];
 $roleId = (int)($user['role_id'] ?? 0);
 $isBroad = in_array($role, ['super_admin', 'general_manager'], true);
 if ($isBroad) {
-    $data['unread_notifications'] = (int)db()->query("SELECT COUNT(*) FROM notifications WHERE is_read = 0")->fetchColumn();
+    $s = db()->prepare("
+        SELECT COUNT(*) FROM notifications n
+        LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
+        WHERE nr.notification_id IS NULL
+    ");
+    $s->execute([$userId]);
+    $data['unread_notifications'] = (int)$s->fetchColumn();
 } else {
     $s = db()->prepare("
-        SELECT COUNT(*) FROM notifications 
-        WHERE is_read = 0 
-          AND (target_user_id = ? OR target_role_id = ? OR (target_user_id IS NULL AND target_role_id IS NULL AND target_department_id IS NULL))
+        SELECT COUNT(*) FROM notifications n
+        LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = ?
+        WHERE nr.notification_id IS NULL
+          AND (n.target_user_id = ? OR n.target_role_id = ? OR (n.target_user_id IS NULL AND n.target_role_id IS NULL AND n.target_department_id IS NULL))
     ");
-    $s->execute([$userId, $roleId]);
+    $s->execute([$userId, $userId, $roleId]);
     $data['unread_notifications'] = (int)$s->fetchColumn();
 }
 
