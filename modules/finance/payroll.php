@@ -43,12 +43,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የቦነስ ወይም አበል መጠን ከ 0 በላይ መሆን አለበት' : 'Bonus amount must be positive.');
             }
 
-            $ps = db()->prepare("SELECT * FROM fin_payslips WHERE id = ?");
+            $ps = db()->prepare("SELECT p.*, r.status AS run_status FROM fin_payslips p JOIN fin_payroll_runs r ON r.id = p.payroll_run_id WHERE p.id = ?");
             $ps->execute([$payslipId]);
             $ps = $ps->fetch();
             if (!$ps) {
                 throw new RuntimeException('Payslip not found.');
             }
+            if (($ps['run_status'] ?? '') === 'finalized') {
+                throw new RuntimeException(current_locale() === 'am' ? 'የጸደቀ (Finalized) የደመወዝ ዙር ላይ ቦነስ መጨመር አይቻልም።' : 'Cannot modify a finalized payroll payslip.');
+            }
+
+            // Preserve any non-tax/non-pension deductions (e.g., staff loan repayments)
+            $otherDeductions = max(0.0, round((float)($ps['deductions'] ?? 0) - ((float)($ps['pension_employee'] ?? 0) + (float)($ps['tax_amount'] ?? 0)), 2));
 
             // Extract earned basic before existing allowances
             $prevAllowances = (float)($ps['allowances'] ?? 0);
@@ -60,9 +66,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Pension strictly on baseSalary / earnedBasic, NEVER on bonuses or allowances
             $pensionEmployee = (float)$ps['pension_employee'];
 
-            // Taxable income = earned basic + allowances LESS the employee
-            // pension (pension is tax-exempt under Proclamation 979/2016).
-            // The old code taxed the pension too (audit 2026-11-15).
+            // Taxable income = earned basic + allowances LESS the employee pension (Proclamation 979/2016).
             $newAllowances = round($prevAllowances + $bonusAmount, 2);
             $taxableGross = max(0.0, round($earnedBasic + $newAllowances - $pensionEmployee, 2));
 
@@ -70,7 +74,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newTax = payroll_calculate_tax($taxableGross);
 
             $newGross = round($earnedBasic + $newAllowances, 2);
-            $newTotalDeductions = round($pensionEmployee + $newTax, 2);
+            $newTotalDeductions = round($pensionEmployee + $newTax + $otherDeductions, 2);
             $newNet = max(0.0, round($newGross - $newTotalDeductions, 2));
             $newRemaining = max(0.0, round($newNet - (float)$ps['total_paid'], 2));
 
@@ -119,23 +123,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $psStmt = db()->prepare("SELECT * FROM fin_payslips WHERE payroll_run_id = ?");
                 $psStmt->execute([$runId]);
                 $payslips = $psStmt->fetchAll();
-                foreach ($payslips as $ps) {
-                    $prevAllowances = (float)($ps['allowances'] ?? 0);
-                    $earnedBasic = (float)$ps['gross_pay'] - $prevAllowances;
-                    if ($earnedBasic <= 0) $earnedBasic = (float)$ps['base_salary'];
+                db()->beginTransaction();
+                try {
+                    foreach ($payslips as $ps) {
+                        $otherDed = max(0.0, round((float)($ps['deductions'] ?? 0) - ((float)($ps['pension_employee'] ?? 0) + (float)($ps['tax_amount'] ?? 0)), 2));
+                        $prevAllowances = (float)($ps['allowances'] ?? 0);
+                        $earnedBasic = (float)$ps['gross_pay'] - $prevAllowances;
+                        if ($earnedBasic <= 0) $earnedBasic = (float)$ps['base_salary'];
 
-                    $pensionEmp = (float)$ps['pension_employee'];
-                    // Taxable income excludes the employee pension
-                    // (tax-exempt under Proclamation 979/2016).
-                    $taxableGross = max(0.0, $earnedBasic + $prevAllowances - $pensionEmp);
-                    $newTax = payroll_calculate_tax($taxableGross);
-                    $newGross = $earnedBasic + $prevAllowances;
-                    $newDed = round($pensionEmp + $newTax, 2);
-                    $newNet = max(0.0, round($newGross - $newDed, 2));
-                    $newRem = max(0.0, round($newNet - (float)$ps['total_paid'], 2));
+                        $pensionEmp = (float)$ps['pension_employee'];
+                        $taxableGross = max(0.0, $earnedBasic + $prevAllowances - $pensionEmp);
+                        $newTax = payroll_calculate_tax($taxableGross);
+                        $newGross = $earnedBasic + $prevAllowances;
+                        $newDed = round($pensionEmp + $newTax + $otherDed, 2);
+                        $newNet = max(0.0, round($newGross - $newDed, 2));
+                        $newRem = max(0.0, round($newNet - (float)$ps['total_paid'], 2));
 
-                    db()->prepare("UPDATE fin_payslips SET tax_amount = ?, deductions = ?, net_pay = ?, remaining_balance = ? WHERE id = ?")
-                        ->execute([$newTax, $newDed, $newNet, $newRem, $ps['id']]);
+                        db()->prepare("UPDATE fin_payslips SET tax_amount = ?, deductions = ?, net_pay = ?, remaining_balance = ? WHERE id = ?")
+                            ->execute([$newTax, $newDed, $newNet, $newRem, $ps['id']]);
+                    }
+                    db()->commit();
+                } catch (Throwable $txErr) {
+                    if (db()->inTransaction()) db()->rollBack();
+                    throw $txErr;
                 }
                 flash(current_locale() === 'am' ? '✓ የደመወዝ ዙሩ ስሌቶች በአዲሶቹ የስራ ግብር እርከኖች መሠረት ታድሰዋል!' : 'Draft payroll recalculated with updated tax brackets.');
             }
@@ -204,7 +214,9 @@ if ($selectedRunId > 0) {
         </p>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <a href="<?= BASE_URL ?>/modules/employees/dashboard.php" class="btn secondary">👥 <?= current_locale() === 'am' ? 'የሰራተኞች ማዕከል' : 'Employees' ?></a>
+        <?php if (has_role(['super_admin', 'general_manager', 'hr_officer'])): ?>
+            <a href="<?= BASE_URL ?>/modules/employees/dashboard.php" class="btn secondary">👥 <?= current_locale() === 'am' ? 'የሰራተኞች ማዕከል' : 'Employees' ?></a>
+        <?php endif; ?>
         <a href="<?= BASE_URL ?>/modules/finance/dashboard.php" class="btn secondary">&larr; <?= current_locale() === 'am' ? 'ወደ ፋይናንስ ማዕከል' : 'Finance Dashboard' ?></a>
     </div>
 </div>

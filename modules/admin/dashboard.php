@@ -257,6 +257,9 @@ require_once __DIR__ . '/../../includes/header.php';
 
 <script>
 const deptData = <?= json_encode($deptProf['departments'], JSON_UNESCAPED_UNICODE) ?>;
+function escHtml(v) {
+    return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 function openDeptModal(deptKey) {
     const d = deptData[deptKey];
@@ -289,10 +292,10 @@ function openDeptModal(deptKey) {
             const tr = document.createElement('tr');
             tr.style.borderBottom = '1px solid var(--border)';
             tr.innerHTML = `
-                <td style="padding:8px;white-space:nowrap">${r.date || '—'}</td>
-                <td style="padding:8px"><strong>${r.item || '—'}</strong></td>
-                <td style="padding:8px">${r.quantity || '—'}</td>
-                <td style="padding:8px">${r.destination || '—'}</td>
+                <td style="padding:8px;white-space:nowrap">${escHtml(r.date || '—')}</td>
+                <td style="padding:8px"><strong>${escHtml(r.item || '—')}</strong></td>
+                <td style="padding:8px">${escHtml(r.quantity || '—')}</td>
+                <td style="padding:8px">${escHtml(r.destination || '—')}</td>
                 <td style="padding:8px;text-align:right"><strong>${Number(r.total_amount).toLocaleString(undefined, {minimumFractionDigits:2})}</strong></td>
                 <td style="padding:8px;text-align:right;color:#2e7d32">${Number(r.cash_paid).toLocaleString(undefined, {minimumFractionDigits:2})}</td>
                 <td style="padding:8px;text-align:right;color:#c62828">${Number(r.credit_unpaid).toLocaleString(undefined, {minimumFractionDigits:2})}</td>
@@ -314,11 +317,11 @@ function openDeptModal(deptKey) {
             const tr = document.createElement('tr');
             tr.style.borderBottom = '1px solid var(--border)';
             tr.innerHTML = `
-                <td style="padding:8px;white-space:nowrap">${x.date || '—'}</td>
-                <td style="padding:8px"><strong>${x.category || '—'}</strong></td>
-                <td style="padding:8px">${x.recipient || '—'}</td>
-                <td style="padding:8px;font-style:italic">${x.description || '—'}</td>
-                <td style="padding:8px">${x.source || 'ካዝና'}</td>
+                <td style="padding:8px;white-space:nowrap">${escHtml(x.date || '—')}</td>
+                <td style="padding:8px"><strong>${escHtml(x.category || '—')}</strong></td>
+                <td style="padding:8px">${escHtml(x.recipient || '—')}</td>
+                <td style="padding:8px;font-style:italic">${escHtml(x.description || '—')}</td>
+                <td style="padding:8px">${escHtml(x.source || 'ካዝና')}</td>
                 <td style="padding:8px;text-align:right;color:#c62828;font-weight:700">${Number(x.amount).toLocaleString(undefined, {minimumFractionDigits:2})}</td>
             `;
             expTbody.appendChild(tr);

@@ -66,6 +66,7 @@ $empCount  = db()->query("SELECT COUNT(*) FROM employees WHERE status='active'")
     <div class="card">
         <h3><?= current_locale() === 'am' ? 'አጠቃላይ የስርዓት ቅንብሮች' : 'General Settings' ?></h3>
         <form method="post"><?= csrf_field() ?>
+            <input type="hidden" name="low_stock_threshold" value="<?= h($low_stock) ?>">
             <div class="form-group"><label><?= current_locale() === 'am' ? 'የድርጅቱ ስም *' : 'Company Name *' ?></label>
                 <input type="text" name="company_name" value="<?= h($company_name) ?>" required>
             </div>

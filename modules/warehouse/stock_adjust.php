@@ -32,6 +32,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException(current_locale() === 'am' ? 'ማስተካከያውን የማጽደቅ ስልጣን የለዎትም።' : 'Unauthorized to approve stock adjustment.');
             }
             $adjId = (int) $_POST['adjustment_id'];
+            $adjChk = db()->prepare("SELECT adjusted_by FROM wh_stock_adjustments WHERE id = ?");
+            $adjChk->execute([$adjId]);
+            $adjOwner = (int)$adjChk->fetchColumn();
+            if ($adjOwner === (int)$currentUser['id'] && !has_role('super_admin')) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ራስዎ የጠየቁትን የክምችት ማስተካከያ ራስዎ ማጽደቅ አይችሉም (Separation of Duties)።' : 'You cannot approve your own stock adjustment request.');
+            }
             stock_adjust_approve($adjId, $currentUser['id']);
             flash(current_locale() === 'am' ? '✓ የክምችት ማስተካከያው ጸድቆ የዕቃው መጠን በራስ-ሰር ተስተካክሏል!' : 'Stock adjustment approved and inventory balance updated.');
         } elseif (isset($_POST['reject_adjustment'])) {

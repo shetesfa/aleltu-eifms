@@ -41,10 +41,22 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
                 dept_material_request_create($deptId, $itemId, $qty, current_user()['id'], $customItemName, $note);
                 flash(t('reqs.submitted', 'Material request sent to Storekeeper for stock check.'));
             } elseif (isset($_POST['confirm_received'])) {
-                dept_material_request_confirm_received((int) $_POST['request_id'], current_user()['id']);
+                $reqId = (int) $_POST['request_id'];
+                $ownChk = db()->prepare("SELECT id FROM dept_material_requests WHERE id = ? AND department_id = ?");
+                $ownChk->execute([$reqId, $deptId]);
+                if (!$ownChk->fetchColumn()) {
+                    throw new RuntimeException(current_locale() === 'am' ? 'ይህ የዕቃ ጥያቄ የዚህ የስራ ክፍል አይደለም።' : 'This material request does not belong to your department.');
+                }
+                dept_material_request_confirm_received($reqId, current_user()['id']);
                 flash('✓ Physical receipt confirmed. Material request is now marked as COMPLETED.');
             }
-            header("Location: {$_SERVER['PHP_SELF']}");
+            $deptRedirectPath = match ($deptCode) {
+                'DAIRY'   => '/modules/dairy/material_request.php',
+                'POULTRY' => '/modules/poultry/material_request.php',
+                'FISH'    => '/modules/fish/material_request.php',
+                default   => '/modules/warehouse/requisitions.php',
+            };
+            header('Location: ' . BASE_URL . $deptRedirectPath);
             exit;
         } catch (Throwable $e) {
             flash('Error: ' . $e->getMessage(), 'error');

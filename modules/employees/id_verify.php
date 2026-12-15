@@ -3,17 +3,17 @@ require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/ethiopian_calendar.php';
 // Public page — reached by scanning the QR code on a printed ID card.
 // Deliberately does not require login, but only exposes non-sensitive
-// identity info (name, photo, department, phone) — never salary, address, etc.
+// identity info (name, photo, department) — never phone, salary, address, etc.
 
 $code = trim($_GET['code'] ?? '');
 $emp = null;
 if ($code !== '') {
     $stmt = db()->prepare(
-        "SELECT e.id, e.full_name, e.amharic_name, e.job_title, e.employee_number, e.phone, e.photo_path, e.status, e.hire_date, d.name AS dept_name
+        "SELECT e.id, e.full_name, e.amharic_name, e.job_title, e.employee_number, e.photo_path, e.status, e.hire_date, d.name AS dept_name
          FROM employees e LEFT JOIN departments d ON d.id = e.department_id
-         WHERE e.employee_number = ? OR e.id = ?"
+         WHERE e.employee_number = ? LIMIT 1"
     );
-    $stmt->execute([$code, (int)$code]);
+    $stmt->execute([$code]);
     $emp = $stmt->fetch();
 }
 ?>
@@ -213,10 +213,6 @@ if ($code !== '') {
                 <div class="info-row">
                     <span class="info-lbl">የሥራ መደብ (Title):</span>
                     <span class="info-val"><?= h($emp['job_title'] ?: 'Staff Member') ?></span>
-                </div>
-                <div class="info-row">
-                    <span class="info-lbl">ስልክ (Phone):</span>
-                    <span class="info-val"><?= h($emp['phone'] ?: '—') ?></span>
                 </div>
                 <?php if (!empty($emp['hire_date'])): ?>
                 <div class="info-row">

@@ -1,7 +1,7 @@
 <?php
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
-require_role(['super_admin', 'general_manager', 'hr_officer', 'field_worker', 'dairy_manager', 'poultry_manager', 'fish_manager', 'warehouse_keeper', 'finance_officer']);
+require_login();
 
 $empId = (int)($_GET['id'] ?? 0);
 
@@ -36,9 +36,7 @@ if (!$isHrOrManager && current_user()) {
     $stmtChk = db()->prepare("SELECT id FROM employees WHERE user_id = ?");
     $stmtChk->execute([(int)current_user()['id']]);
     $chk = $stmtChk->fetchColumn();
-    if ($chk) {
-        $empId = (int) $chk;
-    }
+    $empId = $chk ? (int) $chk : 0;
 } elseif ($empId <= 0 && current_user()) {
     // If not specified, look up current logged in employee
     $stmtChk = db()->prepare("SELECT id FROM employees WHERE user_id = ?");
@@ -51,7 +49,7 @@ if (!$isHrOrManager && current_user()) {
 
 $allEmployees = db()->query("SELECT id, full_name, employee_number, job_title FROM employees WHERE status != 'terminated' ORDER BY full_name")->fetchAll();
 
-if ($empId <= 0 && !empty($allEmployees)) {
+if ($empId <= 0 && $isHrOrManager && !empty($allEmployees)) {
     $empId = (int)$allEmployees[0]['id'];
 }
 

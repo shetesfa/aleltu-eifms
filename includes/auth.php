@@ -85,6 +85,15 @@ function csrf_verify(): void
     }
 }
 
+/** True when the user's linked employee profile is terminated/inactive (login blocked). */
+function employee_login_blocked(int $userId): bool
+{
+    $empStmt = db()->prepare("SELECT status FROM employees WHERE user_id = ? LIMIT 1");
+    $empStmt->execute([$userId]);
+    $empStatus = $empStmt->fetchColumn();
+    return $empStatus && in_array($empStatus, ['terminated', 'inactive'], true);
+}
+
 /**
  * Two-step when 2FA is enabled: password success alone does NOT create a
  * logged-in session — it returns 'needs_2fa' and stashes a pending user ID
@@ -125,10 +134,7 @@ function attempt_login(string $username, string $password): string
     }
 
     // Check if linked employee profile is terminated / inactive
-    $empStmt = db()->prepare("SELECT status FROM employees WHERE user_id = ?");
-    $empStmt->execute([$row['id']]);
-    $empStatus = $empStmt->fetchColumn();
-    if ($empStatus && in_array($empStatus, ['terminated', 'inactive'], true)) {
+    if (employee_login_blocked((int)$row['id'])) {
         return 'inactive';
     }
 
@@ -170,9 +176,12 @@ function complete_2fa_login(string $code): bool
     $row = $stmt->fetch();
 
     if (!$row || !totp_verify_code($row['two_factor_secret'], $code)) {
-        // A wrong 2FA code counts toward the same lockout as a wrong
-        // password: without it, TOTP codes could be guessed without limit.
         login_record_failed_attempt((int)$pendingId);
+        return false;
+    }
+
+    if (employee_login_blocked((int)$row['id'])) {
+        unset($_SESSION['pending_2fa_user_id']);
         return false;
     }
 
@@ -200,6 +209,7 @@ function complete_2fa_recovery_login(string $recoveryCode): bool
     }
 
     if (!totp_verify_recovery_code((int) $pendingId, $recoveryCode)) {
+        login_record_failed_attempt((int)$pendingId);
         return false;
     }
 
@@ -211,7 +221,8 @@ function complete_2fa_recovery_login(string $recoveryCode): bool
     $stmt->execute([$pendingId]);
     $row = $stmt->fetch();
 
-    if (!$row) {
+    if (!$row || employee_login_blocked((int)$row['id'])) {
+        unset($_SESSION['pending_2fa_user_id']);
         return false;
     }
 

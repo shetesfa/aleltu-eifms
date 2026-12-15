@@ -17,6 +17,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 require_once __DIR__ . '/../../includes/header.php';
 
 $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fetchAll();
+$unlinkedUsers = db()->query(
+    "SELECT u.id, u.name, u.email, r.name AS role_name
+     FROM users u
+     JOIN roles r ON r.id = u.role_id
+     LEFT JOIN employees e ON e.user_id = u.id
+     WHERE e.id IS NULL AND u.is_active = 1
+     ORDER BY u.name ASC"
+)->fetchAll();
 $autoEmpNum = employee_generate_number();
 ?>
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -105,6 +113,16 @@ $autoEmpNum = employee_generate_number();
                 <label><?= current_locale() === 'am' ? 'የአደጋ ጊዜ ተጠሪ ስልክ ቁጥር' : 'Emergency Contact Phone' ?></label>
                 <input type="tel" name="emergency_contact_phone" placeholder="09xxxxxxxx">
             </div>
+        </div>
+
+        <div class="form-group">
+            <label><?= current_locale() === 'am' ? 'የሲስተም መግቢያ አካውንት አያይዝ (ለSelf-Service ፖርታል)' : 'Link System User Account (for Self-Service Portal)' ?></label>
+            <select name="user_id">
+                <option value="">— <?= current_locale() === 'am' ? 'አሁን አታያይዝ (Optional)' : 'None / Link Later' ?> —</option>
+                <?php foreach ($unlinkedUsers as $uu): ?>
+                    <option value="<?= (int)$uu['id'] ?>"><?= h($uu['name']) ?> (<?= h($uu['role_name']) ?> — <?= h($uu['email']) ?>)</option>
+                <?php endforeach; ?>
+            </select>
         </div>
 
         <div style="display:flex;gap:10px;margin-top:16px">

@@ -5,6 +5,7 @@
  */
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
+require_login();
 
 if (empty($_GET['id']) || (int)$_GET['id'] <= 0) {
     http_response_code(400);
@@ -13,11 +14,12 @@ if (empty($_GET['id']) || (int)$_GET['id'] <= 0) {
 
 $slipId = (int)$_GET['id'];
 $stmt = db()->prepare(
-    "SELECT p.*, e.full_name, e.employee_number, e.department_id, e.job_title, e.base_salary,
+    "SELECT p.*, e.user_id AS employee_user_id, e.full_name, e.employee_number, e.department_id, d.name AS department_name, e.job_title, e.base_salary,
             r.period_start, r.period_end, r.status AS run_status,
             u.name AS approved_by_name
      FROM fin_payslips p
      JOIN employees e ON e.id = p.employee_id
+     LEFT JOIN departments d ON d.id = e.department_id
      JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
      LEFT JOIN users u ON u.id = r.processed_by
      WHERE p.id = ?"
@@ -30,16 +32,14 @@ if (!$slip) {
     die('<h2>404 Not Found</h2><p>Payslip not found.</p>');
 }
 
-// Access control: self, HR, Finance, GM, super_admin
-$me    = current_user();
-$myEmp = db()->prepare("SELECT id FROM employees WHERE user_id = ?");
-$myEmp->execute([$me['id']]);
-$myEmp = $myEmp->fetch();
-$isSelf = $myEmp && (int)$myEmp['id'] === (int)$slip['employee_id'];
-$isStaff = in_array($me['role'] ?? '', ['super_admin','general_manager','finance_officer','hr_officer']);
+// Access control: super_admin / general_manager / finance_officer / hr_officer OR the payslip owner
+$me = current_user();
+$isOwner = !empty($slip['employee_user_id']) && (int)$slip['employee_user_id'] === (int)($me['id'] ?? 0);
+$isFinanceOrMgmt = has_role(['super_admin', 'general_manager', 'finance_officer', 'hr_officer']);
 
-if (!$isSelf && !$isStaff) {
-    die('Access denied.');
+if (!$isOwner && !$isFinanceOrMgmt) {
+    http_response_code(403);
+    die('<h2>403 Forbidden</h2><p>' . (current_locale() === 'am' ? 'ይህን የደመወዝ ወረቀት ለማየት ፈቃድ የለዎትም።' : 'You do not have permission to view this payslip.') . '</p>');
 }
 ?>
 <!DOCTYPE html>
@@ -99,7 +99,7 @@ th { background: #f5f5f5; font-weight: 600; font-size: 12px; }
         <table>
             <tr><td><strong><?= h(t('emp.full_name', 'Name')) ?></strong></td><td><?= h($slip['full_name']) ?></td></tr>
             <tr><td><strong><?= current_locale() === 'am' ? 'የሰራተኛ መለያ #' : 'Employee No.' ?></strong></td><td><?= h($slip['employee_number']) ?></td></tr>
-            <tr><td><strong><?= h(t('emp.dept', 'Department')) ?></strong></td><td><?= h($slip['department_id'] ? 'Dept #'.$slip['department_id'] : '—') ?></td></tr>
+            <tr><td><strong><?= h(t('emp.dept', 'Department')) ?></strong></td><td><?= h($slip['department_name'] ?: ($slip['department_id'] ? 'Dept #'.$slip['department_id'] : '—')) ?></td></tr>
             <tr><td><strong><?= h(t('emp.position', 'Position')) ?></strong></td><td><?= h($slip['job_title'] ?: '—') ?></td></tr>
         </table>
     </div>

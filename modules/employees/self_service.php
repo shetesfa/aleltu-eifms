@@ -38,18 +38,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $emp) {
     csrf_verify();
     $empId = (int)$emp['id'];
     try {
-        if (isset($_POST['quick_checkin'])) {
-            $today = date('Y-m-d');
-            $existing = db()->prepare("SELECT id FROM attendance WHERE employee_id = ? AND attendance_date = ?");
-            $existing->execute([$empId, $today]);
-            if (!$existing->fetch()) {
-                db()->prepare("INSERT INTO attendance (employee_id, attendance_date, status, check_in_at) VALUES (?, ?, 'present', NOW())")
-                    ->execute([$empId, $today]);
-                flash(current_locale() === 'am' ? '✓ የዛሬ መገኘትዎ በተሳካ ሁኔታ ተመዝግቧል!' : '✓ Check-in recorded for today.');
-            } else {
-                flash(current_locale() === 'am' ? 'የዛሬ መገኘት አስቀድሞ ተመዝግቧል።' : 'Attendance already logged for today.');
-            }
-        } elseif (isset($_POST['submit_leave'])) {
+        if (isset($_POST['submit_leave'])) {
             $sDate = $_POST['start_date'];
             $eDate = $_POST['end_date'];
             $reason = trim($_POST['reason'] ?? '');
@@ -98,9 +87,22 @@ foreach ($attRows as $r) $attByStatus[$r['status']] = (int)$r['cnt'];
 $presentDays = ($attByStatus['present'] ?? 0) + ($attByStatus['half_day'] ?? 0);
 $absentDays  = $attByStatus['absent'] ?? 0;
 
-$todayCheckinRow = db()->query("SELECT check_in_at FROM attendance WHERE employee_id = {$empId} AND attendance_date = CURDATE()")->fetch();
-$todayCheckedIn = (bool) $todayCheckinRow;
-$checkinTime = $todayCheckedIn && !empty($todayCheckinRow['check_in_at']) ? eth_time($todayCheckinRow['check_in_at']) : null;
+$todayAttStmt = db()->prepare(
+    "SELECT status, check_in_at FROM attendance WHERE employee_id = ? AND attendance_date = CURDATE() LIMIT 1"
+);
+$todayAttStmt->execute([$empId]);
+$todayAttRow = $todayAttStmt->fetch();
+$todayStatus = $todayAttRow['status'] ?? null;
+if (!$todayStatus) {
+    $todayLeaveStmt = db()->prepare(
+        "SELECT COUNT(*) FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND CURDATE() BETWEEN start_date AND end_date"
+    );
+    $todayLeaveStmt->execute([$empId]);
+    if ((int)$todayLeaveStmt->fetchColumn() > 0) {
+        $todayStatus = 'on_leave';
+    }
+}
+$checkinTime = !empty($todayAttRow['check_in_at']) ? eth_time($todayAttRow['check_in_at']) : null;
 
 $recentAtt = db()->prepare(
     "SELECT attendance_date, status, check_in_at FROM attendance
@@ -176,21 +178,26 @@ $greeting = $hour < 12
                 <div id="liveClock" style="font-size:18px;font-weight:bold;font-family:monospace;color:var(--text);">--:--:--</div>
             </div>
 
-            <!-- Check-in Action -->
-            <?php if (!$todayCheckedIn): ?>
-                <form method="post" style="margin:0;">
-                    <?= csrf_field() ?>
-                    <input type="hidden" name="quick_checkin" value="1">
-                    <button class="btn" type="submit" style="padding:11px 22px;font-size:14px;font-weight:bold;background:var(--primary);border-color:var(--primary);border-radius:10px;box-shadow:0 4px 14px rgba(46,125,50,0.3);cursor:pointer;color:#fff">
-                        🕒 <?= current_locale() === 'am' ? 'የዛሬ መገኘት መዝግብ (Check-in)' : "Record Today's Check-in" ?>
-                    </button>
-                </form>
-            <?php else: ?>
-                <div style="background:var(--success-bg, rgba(46,125,50,0.15));border:1px solid var(--success, #2e7d32);color:var(--success, #2e7d32);padding:10px 18px;border-radius:10px;font-weight:bold;font-size:14px;display:flex;align-items:center;gap:8px;box-shadow:0 2px 8px rgba(46,125,50,0.1);">
-                    <span style="font-size:16px;">✓</span>
-                    <span><?= current_locale() === 'am' ? "ዛሬ ተገኝተዋል" : "Checked-in for Today" ?> <?= $checkinTime ? "({$checkinTime})" : "" ?></span>
-                </div>
-            <?php endif; ?>
+            <!-- Read-Only Today's Attendance Status (Recorded by HR only for security) -->
+            <?php
+            $todayBadgeStyle = match($todayStatus) {
+                'present'           => 'background:rgba(46,125,50,0.15);border:1px solid #2e7d32;color:#2e7d32;',
+                'half_day'          => 'background:rgba(230,81,0,0.15);border:1px solid #e65100;color:#e65100;',
+                'on_leave', 'leave' => 'background:rgba(21,101,192,0.15);border:1px solid #1565c0;color:#1565c0;',
+                'absent'            => 'background:rgba(198,40,40,0.15);border:1px solid #c62828;color:#c62828;',
+                default             => 'background:var(--hover, rgba(127,127,127,0.12));border:1px solid var(--border);color:var(--text-muted);'
+            };
+            $todayBadgeText = match($todayStatus) {
+                'present'           => (current_locale()==='am' ? '🟢 ዛሬ ተገኝተዋል' : '🟢 Present Today') . ($checkinTime ? " ({$checkinTime})" : ''),
+                'half_day'          => (current_locale()==='am' ? '🟡 ግማሽ ቀን' : '🟡 Half Day'),
+                'on_leave', 'leave' => (current_locale()==='am' ? '🏖️ በጸደቀ ፈቃድ ላይ' : '🏖️ On Approved Leave'),
+                'absent'            => (current_locale()==='am' ? '🔴 ዛሬ ቀሪ ተመዝግቧል' : '🔴 Marked Absent Today'),
+                default             => (current_locale()==='am' ? '⏳ በHR ገና አልተመዘገበም' : '⏳ Pending HR Attendance')
+            };
+            ?>
+            <div style="<?= $todayBadgeStyle ?>padding:10px 18px;border-radius:10px;font-weight:bold;font-size:14px;display:flex;align-items:center;gap:8px;">
+                <span><?= h($todayBadgeText) ?></span>
+            </div>
 
             <!-- ID Card Link -->
             <a href="<?= BASE_URL ?>/modules/employees/id_card.php?id=<?= $empId ?>" class="btn secondary" target="_blank" style="padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:600;">
@@ -420,7 +427,8 @@ $greeting = $hour < 12
                     <tr style="border-bottom:1px solid var(--border);">
                         <td style="padding:10px;"><strong><?= h($t['title']) ?></strong></td>
                         <td style="padding:10px;font-size:12px;color:var(--text-muted);"><?= h($t['due_date'] ? eth_date($t['due_date']) : '—') ?></td>
-                        <td style="padding:10px;"><span class="badge <?= $t['priority'] === 'high' ? 'sold' : 'active' ?>"><?= h(ucfirst($t['priority'])) ?></span></td>
+                        <?php $taskPrio = $t['priority'] ?? ($t['status'] ?? 'pending'); ?>
+                        <td style="padding:10px;"><span class="badge <?= $taskPrio === 'high' ? 'sold' : 'active' ?>"><?= h(ucfirst($taskPrio)) ?></span></td>
                         <td style="padding:10px;text-align:right;">
                             <form method="post" style="margin:0;">
                                 <?= csrf_field() ?>

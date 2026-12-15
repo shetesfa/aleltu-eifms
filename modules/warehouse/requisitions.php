@@ -15,13 +15,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash(t('reqs.submitted', 'Material requisition submitted to Store.'));
         } elseif (isset($_POST['fulfill_requisition'])) {
             $reqId = (int) $_POST['requisition_id'];
-            $req = db()->query("SELECT stock_item_id FROM dept_material_requests WHERE id = {$reqId}")->fetch();
+            $reqStmt = db()->prepare("SELECT stock_item_id FROM dept_material_requests WHERE id = ?");
+            $reqStmt->execute([$reqId]);
+            $req = $reqStmt->fetch();
             if (!$req) {
                 throw new RuntimeException('Request not found.');
             }
             $warehouseId = resolve_warehouse_for_item((int) $req['stock_item_id']);
             dept_material_request_fulfill($reqId, $warehouseId, current_user()['id']);
-            flash('Requisition processed successfully.');
+            flash(current_locale() === 'am' ? '✓ የዕቃ ጥያቄው በተሳካ ሁኔታ ተስተናግዷል።' : 'Requisition processed successfully.');
+        } elseif (isset($_POST['reject_requisition'])) {
+            $reqId = (int) $_POST['requisition_id'];
+            $rejStmt = db()->prepare("UPDATE dept_material_requests SET status = 'rejected' WHERE id = ? AND status = 'pending'");
+            $rejStmt->execute([$reqId]);
+            if ($rejStmt->rowCount() === 1) {
+                log_activity('warehouse', 'reject', 'dept_material_requests', $reqId, "Material request #{$reqId} rejected by warehouse");
+                flash(current_locale() === 'am' ? '✕ የዕቃ ጥያቄው ውድቅ ተደርጓል።' : 'Material request rejected.');
+            } else {
+                flash(current_locale() === 'am' ? 'በመጠባበቅ ላይ ያሉ የዕቃ ጥያቄዎች ብቻ ውድቅ ሊደረጉ ይችላሉ።' : 'Only pending material requests can be rejected.', 'error');
+            }
         }
         header('Location: ' . BASE_URL . '/modules/warehouse/requisitions.php');
         exit;
@@ -138,7 +150,7 @@ foreach ($requisitions as $r) {
                     'rejected' => ['label' => (current_locale()==='am'?'ውድቅ የተደረገ':'Rejected'), 'cls' => 'sold'],
                 ];
                 $st = $statusLabels[$r['status']] ?? ['label' => $r['status'], 'cls' => 'badge'];
-                $canProcess = in_array($r['status'], ['pending'], true);
+                $canProcess = in_array($r['status'], ['pending', 'partially_issued'], true);
                 $displayName = $r['custom_item_name'] ?: $r['item_name'];
             ?>
                 <tr>
@@ -190,6 +202,14 @@ foreach ($requisitions as $r) {
                                     </button>
                                 <?php endif; ?>
                             </form>
+                            <?php if ($r['status'] === 'pending'): ?>
+                                <form method="post" style="margin-top:4px" onsubmit="return confirm('<?= current_locale()==='am'?'ይህን የዕቃ ጥያቄ ውድቅ ማድረግ ይፈልጋሉ?':'Reject this material request?' ?>');">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="reject_requisition" value="1">
+                                    <input type="hidden" name="requisition_id" value="<?= (int) $r['id'] ?>">
+                                    <button class="btn danger" type="submit" style="padding:3px 10px;font-size:11px">✕ <?= current_locale()==='am'?'ውድቅ አድርግ':'Reject' ?></button>
+                                </form>
+                            <?php endif; ?>
                         <?php elseif ($r['status'] === 'completed' || $r['received_confirmed_at']): ?>
                             <span style="color:#2e7d32;font-size:12px;font-weight:600">✓ <?= current_locale()==='am'?'ተጠናቋል':'Closed' ?></span>
                         <?php elseif ($r['status'] === 'sent_to_department'): ?>

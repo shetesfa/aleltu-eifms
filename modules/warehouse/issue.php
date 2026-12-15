@@ -68,7 +68,7 @@ $items = db()->query(
 
 // Departments for direct issue
 $departments = db()->query(
-    "SELECT id, name, code, business_unit FROM departments WHERE code IN ('DAIRY', 'POULTRY', 'FISH', 'FEED', 'VET') ORDER BY id"
+    "SELECT id, name, code, business_unit FROM departments ORDER BY name ASC"
 )->fetchAll();
 
 // Pending Requisitions waiting for store fulfillment

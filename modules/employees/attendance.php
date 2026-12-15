@@ -35,10 +35,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($currStatus === 'leave' || $currStatus === 'on_leave') {
                     continue; // Do NOT overwrite leave!
                 }
-                $hasLeave = (int)db()->query("
-                    SELECT COUNT(*) FROM leave_requests 
-                    WHERE employee_id = {$empId} AND status = 'approved' AND '{$attDate}' BETWEEN start_date AND end_date
-                ")->fetchColumn();
+                $leaveChk = db()->prepare(
+                    "SELECT COUNT(*) FROM leave_requests
+                     WHERE employee_id = ? AND status = 'approved' AND ? BETWEEN start_date AND end_date"
+                );
+                $leaveChk->execute([$empId, $attDate]);
+                $hasLeave = (int)$leaveChk->fetchColumn();
                 if ($hasLeave > 0) {
                     continue; // Do NOT overwrite leave!
                 }
@@ -116,9 +118,11 @@ $prevMonth = $calMonth - 1; $prevYear = $calYear; if ($prevMonth < 1) { $prevMon
 $nextMonth = $calMonth + 1; $nextYear = $calYear; if ($nextMonth > 12) { $nextMonth = 1; $nextYear++; }
 $monthSummary = attendance_month_summary($calYear, $calMonth);
 
-// Matrix Data Query (for monthly grid view)
+// Matrix Data Query (for monthly grid view) — attendance first, then approved leave_requests overlay so leave wins
 $matrixData = [];
 if ($viewMode === 'matrix') {
+    $monthStartStr = sprintf('%04d-%02d-01', $calYear, $calMonth);
+    $monthEndStr   = sprintf('%04d-%02d-%02d', $calYear, $calMonth, $daysInMonth);
     $matrixStmt = db()->prepare(
         "SELECT employee_id, DAY(attendance_date) AS day_num, status
          FROM attendance
@@ -126,7 +130,21 @@ if ($viewMode === 'matrix') {
     );
     $matrixStmt->execute([$calYear, $calMonth]);
     foreach ($matrixStmt->fetchAll() as $m) {
-        $matrixData[$m['employee_id']][$m['day_num']] = $m['status'];
+        $matrixData[$m['employee_id']][$m['day_num']] = $m['status'] === 'leave' ? 'on_leave' : $m['status'];
+    }
+    $lrStmt = db()->prepare(
+        "SELECT employee_id, start_date, end_date FROM leave_requests
+         WHERE status = 'approved' AND start_date <= ? AND end_date >= ?"
+    );
+    $lrStmt->execute([$monthEndStr, $monthStartStr]);
+    foreach ($lrStmt->fetchAll() as $lr) {
+        $s = max($lr['start_date'], $monthStartStr);
+        $e = min($lr['end_date'], $monthEndStr);
+        $dStart = (int)substr($s, 8, 2);
+        $dEnd   = (int)substr($e, 8, 2);
+        for ($d = $dStart; $d <= $dEnd; $d++) {
+            $matrixData[$lr['employee_id']][$d] = 'on_leave';
+        }
     }
 }
 ?>
@@ -376,11 +394,12 @@ if ($viewMode === 'matrix') {
                 <th style="color:#2e7d32;font-weight:bold;padding:6px">P</th>
                 <th style="color:#b3261e;font-weight:bold;padding:6px">A</th>
                 <th style="color:#e65100;font-weight:bold;padding:6px">H</th>
+                <th style="color:#1565c0;font-weight:bold;padding:6px">L</th>
             </tr>
         </thead>
         <tbody>
             <?php foreach ($employees as $emp):
-                $pCount = 0; $aCount = 0; $hCount = 0;
+                $pCount = 0; $aCount = 0; $hCount = 0; $lCount = 0;
                 $empRecords = $matrixData[$emp['id']] ?? [];
             ?>
             <tr style="border-bottom:1px solid var(--border)" data-emp-row="<?= (int)$emp['id'] ?>">
@@ -394,7 +413,7 @@ if ($viewMode === 'matrix') {
                     if ($st === 'present') { $pCount++; $mark = 'P'; $cellClass = 'att-p'; }
                     elseif ($st === 'absent') { $aCount++; $mark = 'A'; $cellClass = 'att-a'; }
                     elseif ($st === 'half_day') { $hCount++; $mark = 'H'; $cellClass = 'att-h'; }
-                    elseif ($st === 'on_leave' || $st === 'leave') { $mark = 'L'; $cellClass = 'att-l'; }
+                    elseif ($st === 'on_leave' || $st === 'leave') { $lCount++; $mark = 'L'; $cellClass = 'att-l'; }
                     else { $mark = '—'; $cellClass = 'att-blank'; }
                 ?>
                     <td class="att-cell <?= $cellClass ?>"
@@ -408,6 +427,7 @@ if ($viewMode === 'matrix') {
                 <td class="att-sum-p" style="font-weight:bold;padding:6px"><?= $pCount ?></td>
                 <td class="att-sum-a" style="font-weight:bold;padding:6px"><?= $aCount ?></td>
                 <td class="att-sum-h" style="font-weight:bold;padding:6px"><?= $hCount ?></td>
+                <td class="att-sum-l" style="font-weight:bold;padding:6px;color:#1565c0"><?= $lCount ?></td>
             </tr>
             <?php endforeach; ?>
         </tbody>
@@ -435,15 +455,18 @@ if ($viewMode === 'matrix') {
     var classes = { '': 'att-blank', present: 'att-p', absent: 'att-a', half_day: 'att-h', on_leave: 'att-l' };
 
     function recount(row) {
-        var p = 0, a = 0, h = 0;
+        var p = 0, a = 0, h = 0, l = 0;
         row.querySelectorAll('.att-cell').forEach(function (c) {
             if (c.dataset.status === 'present') p++;
             else if (c.dataset.status === 'absent') a++;
             else if (c.dataset.status === 'half_day') h++;
+            else if (c.dataset.status === 'on_leave' || c.dataset.status === 'leave') l++;
         });
         row.querySelector('.att-sum-p').textContent = p;
         row.querySelector('.att-sum-a').textContent = a;
         row.querySelector('.att-sum-h').textContent = h;
+        var lEl = row.querySelector('.att-sum-l');
+        if (lEl) lEl.textContent = l;
     }
 
     function toast(msg, isError) {
@@ -474,7 +497,7 @@ if ($viewMode === 'matrix') {
             status: next
         });
 
-        fetch(BASE_URL . '/modules/employees/attendance_ajax.php', {
+        fetch('<?= BASE_URL ?>/modules/employees/attendance_ajax.php', {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: body
@@ -536,8 +559,9 @@ if ($viewMode === 'matrix') {
                 $p = (int)($sum['present'] ?? 0);
                 $a = (int)($sum['absent'] ?? 0);
                 $h = (int)($sum['half_day'] ?? 0);
+                $l = (int)($sum['on_leave'] ?? 0);
                 
-                $cellBg = $isSelected ? 'rgba(46,125,50,0.08)' : '#fff';
+                $cellBg = $isSelected ? 'rgba(46,125,50,0.12)' : 'var(--card)';
                 $border = $isSelected ? '2px solid var(--primary)' : '1px solid var(--border)';
                 
                 echo '<td style="background:' . $cellBg . ';border:' . $border . ';height:90px;vertical-align:top;padding:8px;text-align:left">';
@@ -546,11 +570,12 @@ if ($viewMode === 'matrix') {
                 echo '<a href="?view=roster&date=' . $dateStr . '&cal_month=' . $calMonth . '&cal_year=' . $calYear . '&dept_id=' . $deptFilter . '" class="btn secondary" style="padding:1px 6px;font-size:10px">Open →</a>';
                 echo '</div>';
                 
-                if ($p > 0 || $a > 0 || $h > 0) {
+                if ($p > 0 || $a > 0 || $h > 0 || $l > 0) {
                     echo '<div style="font-size:11px;display:flex;flex-direction:column;gap:2px">';
                     if ($p > 0) echo '<span style="color:#2e7d32;font-weight:600">🟢 ' . $p . ' present</span>';
                     if ($a > 0) echo '<span style="color:#b3261e;font-weight:600">🔴 ' . $a . ' absent</span>';
                     if ($h > 0) echo '<span style="color:#e65100">🟡 ' . $h . ' half-day</span>';
+                    if ($l > 0) echo '<span style="color:#1565c0;font-weight:600">🏖️ ' . $l . ' leave</span>';
                     echo '</div>';
                 } else {
                     echo '<div style="font-size:11px;color:var(--text-muted);font-style:italic">No records</div>';

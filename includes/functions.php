@@ -834,27 +834,40 @@ function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $
 
 function employee_register(array $data): int
 {
+    $userId = !empty($data['user_id']) ? (int)$data['user_id'] : null;
+    if ($userId !== null) {
+        $dupChk = db()->prepare("SELECT id FROM employees WHERE user_id = ? LIMIT 1");
+        $dupChk->execute([$userId]);
+        if ($dupChk->fetchColumn()) {
+            throw new InvalidArgumentException(
+                current_locale() === 'am'
+                    ? 'ይህ የተጠቃሚ አካውንት ቀድሞ ከሌላ ሰራተኛ ጋር ተያይዟል።'
+                    : 'This user account is already linked to an existing employee record.'
+            );
+        }
+    }
     $stmt = db()->prepare(
         "INSERT INTO employees (
-            department_id, employee_number, full_name, amharic_name, job_title,
+            user_id, department_id, employee_number, full_name, amharic_name, job_title,
             employment_type, national_id, blood_group, emergency_contact, emergency_contact_phone,
             phone, hire_date, base_salary, is_driver, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')"
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')"
     );
     $stmt->execute([
-        $data['department_id'] ?: null,
+        $userId,
+        !empty($data['department_id']) ? (int)$data['department_id'] : null,
         $data['employee_number'],
         $data['full_name'],
-        $data['amharic_name'] ?: null,
-        $data['job_title'] ?: null,
-        $data['employment_type'] ?: 'permanent',
-        $data['national_id'] ?: null,
+        !empty($data['amharic_name']) ? $data['amharic_name'] : null,
+        !empty($data['job_title']) ? $data['job_title'] : null,
+        !empty($data['employment_type']) ? $data['employment_type'] : 'permanent',
+        !empty($data['national_id']) ? $data['national_id'] : null,
         $data['blood_group'] ?? null,
-        $data['emergency_contact'] ?: null,
-        $data['emergency_contact_phone'] ?: null,
-        $data['phone'] ?: null,
-        $data['hire_date'] ?: null,
-        $data['base_salary'] ?: null,
+        !empty($data['emergency_contact']) ? $data['emergency_contact'] : null,
+        !empty($data['emergency_contact_phone']) ? $data['emergency_contact_phone'] : null,
+        !empty($data['phone']) ? $data['phone'] : null,
+        !empty($data['hire_date']) ? $data['hire_date'] : null,
+        isset($data['base_salary']) && $data['base_salary'] !== '' ? (float)$data['base_salary'] : null,
         isset($data['is_driver']) ? 1 : 0,
     ]);
     $id = (int) db()->lastInsertId();
@@ -957,8 +970,8 @@ function leave_decide(int $leaveId, string $decision): void
 
                 $upsert = db()->prepare("
                     INSERT INTO attendance (employee_id, attendance_date, status, notes, recorded_by)
-                    VALUES (?, ?, 'leave', ?, ?)
-                    ON DUPLICATE KEY UPDATE status = 'leave', notes = VALUES(notes), recorded_by = VALUES(recorded_by)
+                    VALUES (?, ?, 'on_leave', ?, ?)
+                    ON DUPLICATE KEY UPDATE status = 'on_leave', notes = VALUES(notes), recorded_by = VALUES(recorded_by)
                 ");
 
                 $period = new DatePeriod($start, new DateInterval('P1D'), $end);
@@ -1513,13 +1526,13 @@ function expense_approve(int $expenseId): void
         $expense->execute([$expenseId]);
         $expense = $expense->fetch();
         if (!$expense || $expense['status'] !== 'pending') {
-            throw new RuntimeException('Only a pending expense can be approved.');
+            throw new RuntimeException(current_locale() === 'am' ? 'በመጠባበቅ ላይ ያሉ ወጪዎች ብቻ ሊጸድቁ ይችላሉ።' : 'Only pending expenses can be approved.');
         }
 
         $updated = db()->prepare("UPDATE fin_expenses SET status = 'approved', approved_by = ? WHERE id = ? AND status = 'pending'");
         $updated->execute([(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1), $expenseId]);
         if ($updated->rowCount() === 0) {
-            throw new RuntimeException('Only a pending expense can be approved.');
+            throw new RuntimeException(current_locale() === 'am' ? 'በመጠባበቅ ላይ ያሉ ወጪዎች ብቻ ሊጸድቁ ይችላሉ።' : 'Only pending expenses can be approved.');
         }
 
         $bankAccountId = $expense['bank_account_id'] ? (int)$expense['bank_account_id'] : null;
@@ -1616,8 +1629,15 @@ function purchase_order_create_from_request(int $requestId, string $supplierName
 
 function purchase_order_approve(int $poId): void
 {
-    db()->prepare("UPDATE fin_purchase_orders SET status = 'approved', approved_by = ? WHERE id = ? AND status = 'pending_approval'")
-        ->execute([(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1), $poId]);
+    if (!function_exists('has_role') || !has_role(['super_admin', 'general_manager'])) {
+        throw new RuntimeException(current_locale() === 'am' ? 'የግዢ ትዕዛዝ (PO) ማጽደቅ የሚችለው ዋና ስራ አስኪያጅ (GM) ወይም Super Admin ብቻ ነው።' : 'Only General Manager or Super Admin can approve Purchase Orders.');
+    }
+    $approverId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+    $stmt = db()->prepare("UPDATE fin_purchase_orders SET status = 'approved', approved_by = ? WHERE id = ? AND status = 'pending_approval'");
+    $stmt->execute([$approverId, $poId]);
+    if ($stmt->rowCount() !== 1) {
+        throw new RuntimeException(current_locale() === 'am' ? 'የግዢ ትዕዛዙ በመጠባበቅ ላይ (pending approval) አይደለም።' : 'Purchase order is not pending approval.');
+    }
     log_activity('finance', 'update', 'fin_purchase_orders', $poId, 'PO approved (BR-FN02)');
 }
 
@@ -1696,7 +1716,7 @@ function payroll_can_finalize(string $start, string $end): bool
 
     $stmt = db()->prepare(
         "SELECT COUNT(*) FROM employees e
-         WHERE e.status = 'active' AND NOT EXISTS (
+         WHERE e.status = 'active' AND e.base_salary > 0 AND NOT EXISTS (
             SELECT 1 FROM attendance a WHERE a.employee_id = e.id AND a.attendance_date BETWEEN ? AND ?
          )"
     );
@@ -1899,7 +1919,7 @@ function payroll_generate_draft_slips(int $runId): void
 {
     $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
     if (!$run) return;
-    $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave')")->fetchAll();
+    $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave') AND base_salary > 0")->fetchAll();
     foreach ($employees as $emp) {
         $v = payroll_build_slip_values($run, $emp, $runId);
         if ($v['existing_slip_id']) continue; // slip already exists (e.g. bonus added)
@@ -1945,7 +1965,7 @@ function payroll_finalize(int $runId): void
         $ownsTx = true;
     }
     try {
-        $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave')")->fetchAll();
+        $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave') AND base_salary > 0")->fetchAll();
         foreach ($employees as $emp) {
             // Shared computation (tax 979/2016, pension 715/2011, absence
             // deduction, preserved allowances) — the same values a draft
@@ -3478,36 +3498,57 @@ function dept_material_request_create(int $deptId, int $stockItemId, float $requ
 
 function dept_material_request_fulfill(int $requestId, int $warehouseId, int $fulfilledBy): void
 {
-    $req = db()->query(
-        "SELECT r.*, i.name AS item_name, d.name AS dept_name, d.business_unit AS dept_unit_tag
-         FROM dept_material_requests r 
-         JOIN wh_stock_items i ON i.id = r.stock_item_id
-         JOIN departments d ON d.id = r.department_id
-         WHERE r.id = " . (int)$requestId
-    )->fetch();
-
-    if (!$req || in_array($req['status'], ['completed', 'fulfilled', 'sent_to_department'], true)) {
-        throw new RuntimeException("Request not found or already processed.");
-    }
-
-    // The requesting department's business_unit (dairy | poultry | fish | warehouse | ...)
-    // is used both as the stock-issue destination_type (so finance_dept_costs can
-    // attribute consumption to the correct department) and as the notification
-    // module/link, so notifications route back to the department that actually asked.
-    $deptUnitTag = $req['dept_unit_tag'] ?: 'general_overhead';
-    $deptRequestLink = BASE_URL . "/modules/{$deptUnitTag}/material_request.php";
-    
-    // Check available stock in warehouse
-    $availStmt = db()->prepare("SELECT COALESCE(SUM(quantity_on_hand), 0) FROM wh_stock_batches WHERE warehouse_id = ? AND stock_item_id = ? AND quantity_on_hand > 0");
-    $availStmt->execute([$warehouseId, $req['stock_item_id']]);
-    $availableStock = (float)$availStmt->fetchColumn();
-    
     $ownsTx = false;
     if (!db()->inTransaction()) {
         db()->beginTransaction();
         $ownsTx = true;
     }
     try {
+        // Atomically claim the request inside the transaction: only pending or partially_issued may be fulfilled
+        $claim = db()->prepare(
+            "UPDATE dept_material_requests
+             SET status = 'fulfilled'
+             WHERE id = ? AND status IN ('pending', 'partially_issued')"
+        );
+        $claim->execute([$requestId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException(
+                current_locale() === 'am'
+                    ? 'ይህ የዕቃ ጥያቄ አልተገኘም ወይም ቀድሞ ተስተናግዷል።'
+                    : 'Request not found or already processed.'
+            );
+        }
+
+        $reqStmt = db()->prepare(
+            "SELECT r.*, i.name AS item_name, d.name AS dept_name, d.business_unit AS dept_unit_tag
+             FROM dept_material_requests r 
+             JOIN wh_stock_items i ON i.id = r.stock_item_id
+             JOIN departments d ON d.id = r.department_id
+             WHERE r.id = ?"
+        );
+        $reqStmt->execute([$requestId]);
+        $req = $reqStmt->fetch();
+        if (!$req) {
+            throw new RuntimeException(
+                current_locale() === 'am'
+                    ? 'ይህ የዕቃ ጥያቄ አልተገኘም።'
+                    : 'Request not found.'
+            );
+        }
+
+        // The requesting department's business_unit (dairy | poultry | fish | warehouse | ...)
+        // is used both as the stock-issue destination_type (so finance_dept_costs can
+        // attribute consumption to the correct department) and as the notification
+        // module/link, so notifications route back to the department that actually asked.
+        $deptUnitTag = $req['dept_unit_tag'] ?: 'general_overhead';
+        $deptRequestLink = in_array($deptUnitTag, ['dairy', 'poultry', 'fish'], true)
+            ? BASE_URL . "/modules/{$deptUnitTag}/material_request.php"
+            : BASE_URL . "/modules/warehouse/requisitions.php";
+        
+        // Check available stock in warehouse
+        $availStmt = db()->prepare("SELECT COALESCE(SUM(quantity_on_hand), 0) FROM wh_stock_batches WHERE warehouse_id = ? AND stock_item_id = ? AND quantity_on_hand > 0");
+        $availStmt->execute([$warehouseId, $req['stock_item_id']]);
+        $availableStock = (float)$availStmt->fetchColumn();
         $requested = (float)$req['requested_quantity'];
         
         if ($availableStock >= $requested) {

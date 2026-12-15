@@ -38,6 +38,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $expId = (int) db()->lastInsertId();
 
             if ($autoApprove) {
+                $payMethod = 'cash';
+                if ($bankId) {
+                    $accStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
+                    $accStmt->execute([$bankId]);
+                    $accType = $accStmt->fetchColumn();
+                    if ($accType === 'cash') {
+                        $payMethod = 'cash';
+                    } elseif ($accType === 'mobile') {
+                        $payMethod = 'telebirr';
+                    } else {
+                        $payMethod = 'bank';
+                    }
+                }
                 finance_record_transaction(
                     'outflow',
                     $amount,
@@ -48,7 +61,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'fin_expenses',
                     $expId,
                     null,
-                    'cash',
+                    $payMethod,
                     $bankId
                 );
             }
@@ -58,39 +71,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (isset($_POST['approve_expense'])) {
             require_role(['super_admin', 'general_manager']);
             $expId = (int)$_POST['expense_id'];
-
-            $expStmt = db()->prepare("SELECT * FROM fin_expenses WHERE id = ?");
-            $expStmt->execute([$expId]);
-            $exp = $expStmt->fetch();
-
-            if ($exp && $exp['status'] === 'pending') {
-                db()->prepare("UPDATE fin_expenses SET status = 'approved', approved_by = ? WHERE id = ?")
-                    ->execute([$currentUser['id'], $expId]);
-
-                finance_record_transaction(
-                    'outflow',
-                    (float)$exp['amount'],
-                    $exp['unit_tag'],
-                    $exp['category'],
-                    $exp['expense_date'],
-                    $exp['description'] ?: "የጸደቀ የወጪ ክፍያ #{$expId}",
-                    'fin_expenses',
-                    $expId,
-                    null,
-                    'cash',
-                    $exp['bank_account_id']
-                );
-
-                log_activity('finance', 'approve', 'fin_expenses', $expId, "Approved expense #{$expId} by User #{$currentUser['id']}");
-                flash(current_locale() === 'am' ? '✓ ወጪው ጸድቆ በፋይናንስ መዝገብ ተይዟል።' : 'Expense approved and booked.');
-            }
+            expense_approve($expId);
+            flash(current_locale() === 'am' ? '✓ ወጪው ጸድቆ በፋይናንስ መዝገብ ተይዟል።' : 'Expense approved and booked.');
         } elseif (isset($_POST['reject_expense'])) {
             require_role(['super_admin', 'general_manager']);
             $expId = (int)$_POST['expense_id'];
-            db()->prepare("UPDATE fin_expenses SET status = 'rejected', approved_by = ? WHERE id = ?")
-                ->execute([$currentUser['id'], $expId]);
-            log_activity('finance', 'reject', 'fin_expenses', $expId, "Rejected expense #{$expId} by User #{$currentUser['id']}");
-            flash(current_locale() === 'am' ? '✕ ወጪው ውድቅ ተደርጓል።' : 'Expense rejected.');
+            $rejStmt = db()->prepare("UPDATE fin_expenses SET status = 'rejected', approved_by = ? WHERE id = ? AND status = 'pending'");
+            $rejStmt->execute([$currentUser['id'], $expId]);
+            if ($rejStmt->rowCount() > 0) {
+                log_activity('finance', 'reject', 'fin_expenses', $expId, "Rejected expense #{$expId} by User #{$currentUser['id']}");
+                flash(current_locale() === 'am' ? '✕ ወጪው ውድቅ ተደርጓል።' : 'Expense rejected.');
+            } else {
+                flash(current_locale() === 'am' ? 'ይህ ወጪ ቀድሞ ውሳኔ ስላገኘ ውድቅ ማድረግ አይቻልም።' : 'Only pending expenses can be rejected.', 'error');
+            }
         }
 
         header('Location: ' . BASE_URL . '/modules/finance/expenses.php');
@@ -195,7 +188,7 @@ if (!empty($filterPerson)) {
             COUNT(DISTINCT unit_tag) as units_count
         FROM fin_expenses e
         LEFT JOIN users u ON u.id = e.requested_by
-        WHERE (e.recipient_name LIKE ? OR u.name LIKE ?)
+        WHERE e.status = 'approved' AND (e.recipient_name LIKE ? OR u.name LIKE ?)
     ");
     $pStmt->execute(['%' . $filterPerson . '%', '%' . $filterPerson . '%']);
     $personStats = $pStmt->fetch();

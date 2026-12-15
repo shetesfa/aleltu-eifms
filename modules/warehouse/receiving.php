@@ -13,7 +13,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $postAction = $_POST['post_action'] ?? 'store'; // 'store' or 'send_to_dept'
             
             store_confirm_receipt($receivingId, $receivedQty, $reason, current_user()['id'], $postAction);
-            flash(current_locale() === 'am' ? '✓ ዕቃው ተረጋግጦ ወደ ዋናው መጋዘን ክምችት ገብቷል!' : 'Delivery verified and added to stock.');
+            if ($postAction === 'send_to_dept') {
+                flash(current_locale() === 'am' ? '✓ ዕቃው ተረጋግጦ ለጠየቀው የስራ ክፍል ተልኳል!' : 'Delivery verified and dispatched to requesting department.');
+            } else {
+                flash(current_locale() === 'am' ? '✓ ዕቃው ተረጋግጦ ወደ ዋናው መጋዘን ክምችት ገብቷል!' : 'Delivery verified and added to stock.');
+            }
         } elseif (isset($_POST['manual_owner_receive'])) {
             $warehouseId = 1; // 1 Unified Main Central Warehouse
             $itemSelectionType = $_POST['item_selection_type'] ?? 'catalog';
@@ -33,26 +37,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException('ምክንያት ወይም ማብራሪያ ማስገባት ግዴታ ነው (Reason / note is required).');
             }
 
-            // Handle custom entered item name
+            if (($itemSelectionType === 'custom' || $itemId <= 0) && $customItemName === '') {
+                throw new InvalidArgumentException('እባክዎ የዕቃውን ስም ያስገቡ (Please enter item name).');
+            }
+
+            $ownsTx = false;
+            if (!db()->inTransaction()) {
+                db()->beginTransaction();
+                $ownsTx = true;
+            }
+
+            // Handle custom entered item name inside the transaction so rollback leaves no orphan catalog item
             if ($itemSelectionType === 'custom' || $itemId <= 0) {
-                if ($customItemName === '') {
-                    throw new InvalidArgumentException('እባክዎ የዕቃውን ስም ያስገቡ (Please enter item name).');
-                }
-                // Check if already exists in wh_stock_items
                 $chk = db()->prepare("SELECT id FROM wh_stock_items WHERE LOWER(name) = LOWER(?) LIMIT 1");
                 $chk->execute([$customItemName]);
                 $existingId = $chk->fetchColumn();
                 if ($existingId) {
                     $itemId = (int) $existingId;
                 } else {
-                    $cleanSku = 'ITM-' . strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $customItemName), 0, 5)) . '-' . rand(100, 999);
-                    $ins = db()->prepare("INSERT INTO wh_stock_items (sku, name, product_class, unit, is_perishable) VALUES (?, ?, 'general', 'KG', 0)");
-                    $ins->execute([$cleanSku, $customItemName]);
+                    $customUnit = strtoupper(trim($_POST['custom_unit'] ?? 'KG'));
+                    if (!in_array($customUnit, ['KG', 'L', 'PCS', 'BAG', 'BOTTLE', 'BOX'], true)) {
+                        $customUnit = 'KG';
+                    }
+                    $customPart = trim($_POST['custom_partition'] ?? 'materials_supplies');
+                    if (!in_array($customPart, ['finished_products', 'feed_nutrition', 'materials_supplies'], true)) {
+                        $customPart = 'materials_supplies';
+                    }
+                    $skuPrefix = 'ITM-' . (strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $customItemName), 0, 5)) ?: 'CUST');
+                    $skuChk = db()->prepare("SELECT 1 FROM wh_stock_items WHERE sku = ? LIMIT 1");
+                    $cleanSku = null;
+                    for ($attempt = 0; $attempt < 5; $attempt++) {
+                        $candidate = $skuPrefix . '-' . random_int(100, 999);
+                        $skuChk->execute([$candidate]);
+                        if (!$skuChk->fetchColumn()) {
+                            $cleanSku = $candidate;
+                            break;
+                        }
+                    }
+                    if ($cleanSku === null) {
+                        $cleanSku = $skuPrefix . '-' . strtoupper(substr(bin2hex(random_bytes(3)), 0, 6));
+                    }
+                    $ins = db()->prepare("INSERT INTO wh_stock_items (sku, name, product_class, partition_code, unit, is_perishable) VALUES (?, ?, 'general', ?, ?, 0)");
+                    $ins->execute([$cleanSku, $customItemName, $customPart, $customUnit]);
                     $itemId = (int) db()->lastInsertId();
                 }
             }
 
-            db()->beginTransaction();
             stock_receive($warehouseId, $itemId, $qty, $sourceType, null, 'manual_owner');
             $code = 'RCV-MAN-' . date('ymd') . '-' . rand(100, 999);
             $stmt = db()->prepare(
@@ -61,7 +91,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             );
             $stmt->execute([$code, $sourceType, $refNote, $warehouseId, $itemId, $qty, $qty, current_user()['id'], current_user()['id']]);
             $rcvId = (int) db()->lastInsertId();
-            db()->commit();
+            if ($ownsTx) db()->commit();
 
             log_activity('warehouse', 'create', 'wh_store_receiving', $rcvId, "Direct intake: {$qty} units from {$sourceType}. Ref: {$refNote}");
             flash('✓ ዕቃው ተረጋግጦ ወደ ዋና መጋዘን ክምችት ገብቷል (Delivery verified and added to stock).');
@@ -69,6 +99,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         header('Location: ' . BASE_URL . '/modules/warehouse/receiving.php');
         exit;
     } catch (Throwable $e) {
+        if (db()->inTransaction()) {
+            db()->rollBack();
+        }
         flash('Error: ' . $e->getMessage(), 'error');
     }
 }
@@ -258,9 +291,32 @@ $items = db()->query("SELECT id, name, sku, unit, partition_code FROM wh_stock_i
             </select>
         </div>
 
-        <div class="form-group" id="customItemGroup" style="display:none">
-            <label>የዕቃው ስም በጽሑፍ (Custom Item Name) *</label>
-            <input type="text" name="custom_item_name" id="customItemInput" placeholder="ለምሳሌ፡ የከብቶች መኖ፣ አዲስ ማዳበሪያ">
+        <div id="customItemGroup" style="display:none">
+            <div class="form-group">
+                <label>የዕቃው ስም በጽሑፍ (Custom Item Name) *</label>
+                <input type="text" name="custom_item_name" id="customItemInput" placeholder="ለምሳሌ፡ የከብቶች መኖ፣ አዲስ ማዳበሪያ">
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label>መለኪያ (Unit)</label>
+                    <select name="custom_unit">
+                        <option value="KG">KG (ኪሎግራም)</option>
+                        <option value="L">L (ሊትር)</option>
+                        <option value="PCS">PCS (ፍሬ/ቁጥር)</option>
+                        <option value="BAG">BAG (ጆንያ/ከረጢት)</option>
+                        <option value="BOTTLE">BOTTLE (ጠርሙስ)</option>
+                        <option value="BOX">BOX (ሳጥን)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>የመጋዘን ክፍል (Partition)</label>
+                    <select name="custom_partition">
+                        <option value="materials_supplies">ክፍል 3፡ ዕቃዎችና መድኃኒት</option>
+                        <option value="feed_nutrition">ክፍል 2፡ የእንስሳት መኖ</option>
+                        <option value="finished_products">ክፍል 1፡ የተጠናቀቁ ምርቶች</option>
+                    </select>
+                </div>
+            </div>
         </div>
 
         <div class="form-row">
