@@ -6,7 +6,11 @@ require_once __DIR__ . '/../../includes/header.php';
 
 // HR KPIs
 $totalEmployees = (int) db()->query("SELECT COUNT(*) FROM employees WHERE status = 'active'")->fetchColumn();
-$onLeaveEmployees = (int) db()->query("SELECT COUNT(*) FROM employees WHERE status = 'on_leave'")->fetchColumn();
+$onLeaveEmployees = (int) db()->query(
+    "SELECT COUNT(DISTINCT e.id) FROM employees e
+     LEFT JOIN leave_requests lr ON lr.employee_id = e.id AND lr.status = 'approved' AND CURDATE() BETWEEN lr.start_date AND lr.end_date
+     WHERE e.status != 'terminated' AND (e.status = 'on_leave' OR lr.id IS NOT NULL)"
+)->fetchColumn();
 $pendingLeaveReqs = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status = 'pending'")->fetchColumn();
 $todayPresent = (int) db()->query("SELECT COUNT(DISTINCT employee_id) FROM attendance WHERE attendance_date = CURDATE() AND status = 'present'")->fetchColumn();
 
@@ -63,7 +67,7 @@ $recentAtt = db()->query(
     </div>
 </div>
 
-<div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
+<div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(320px, 1fr));gap:20px">
     <!-- Pending Leave Approvals -->
     <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">

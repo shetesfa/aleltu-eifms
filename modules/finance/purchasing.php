@@ -17,9 +17,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             purchase_order_create_from_request((int) $_POST['create_po_from'], $supplierName, $unitPrice);
             flash('Purchase order created successfully.');
+        } elseif (isset($_POST['reject_pr'])) {
+            $prId = (int) $_POST['reject_pr'];
+            $rejStmt = db()->prepare("UPDATE fin_purchase_requests SET status = 'rejected' WHERE id = ? AND status = 'pending'");
+            $rejStmt->execute([$prId]);
+            if ($rejStmt->rowCount() === 1) {
+                log_activity('finance', 'reject', 'fin_purchase_requests', $prId, "Purchase request #{$prId} rejected");
+                flash(current_locale() === 'am' ? '✕ የግዢ ጥያቄው ውድቅ ተደርጓል።' : 'Purchase request rejected.');
+            } else {
+                flash(current_locale() === 'am' ? 'በመጠባበቅ ላይ ያሉ የግዢ ጥያቄዎች ብቻ ውድቅ ሊደረጉ ይችላሉ።' : 'Only pending purchase requests can be rejected.', 'error');
+            }
         } elseif (isset($_POST['approve_po'])) {
+            require_role(['super_admin', 'general_manager']);
             purchase_order_approve((int) $_POST['approve_po']);
-            flash('Purchase order approved.');
+            flash(current_locale() === 'am' ? '✓ የግዢ ትዕዛዙ (PO) ጸድቋል።' : 'Purchase order approved.');
         } elseif (isset($_POST['receive_po'])) {
             $poId = (int) $_POST['receive_po'];
             $po = db()->query("SELECT stock_item_id FROM fin_purchase_orders WHERE id = " . $poId)->fetch();
@@ -138,6 +149,10 @@ $prevPriceStmt = db()->prepare("SELECT COALESCE(MAX(unit_price), 0) FROM fin_pur
                                     <input type="number" step="0.01" min="0.01" name="unit_price" placeholder="<?= current_locale() === 'am' ? 'ነጠላ ዋጋ' : 'Unit Price' ?>" required style="width:100px;padding:4px 6px">
                                     <button class="btn secondary" type="submit" style="padding:4px 10px;font-size:12px"><?= current_locale() === 'am' ? 'ትዕዛዝ አውጣ' : 'Create PO' ?></button>
                                 </form>
+                                <form method="post" style="margin-top:4px" onsubmit="return confirm('<?= current_locale() === 'am' ? 'ይህን የግዢ ጥያቄ ውድቅ ማድረግ ይፈልጋሉ?' : 'Reject this purchase request?' ?>');"><?= csrf_field() ?>
+                                    <input type="hidden" name="reject_pr" value="<?= (int) $r['id'] ?>">
+                                    <button class="btn danger" type="submit" style="padding:3px 8px;font-size:11px">✕ <?= current_locale() === 'am' ? 'ውድቅ አድርግ' : 'Reject' ?></button>
+                                </form>
                             <?php else: ?>
                                 <span class="text-muted">✓ <?= current_locale() === 'am' ? 'ተቀይሯል' : 'Converted' ?></span>
                             <?php endif; ?>
@@ -226,7 +241,7 @@ $prevPriceStmt = db()->prepare("SELECT COALESCE(MAX(unit_price), 0) FROM fin_pur
                         <span class="<?= $orderStatusBadge ?>"><?= h($orderStatusText) ?></span>
                     </td>
                     <td>
-                        <?php if ($o['status'] === 'pending_approval'): ?>
+                        <?php if ($o['status'] === 'pending_approval' && has_role(['super_admin', 'general_manager'])): ?>
                             <?php if ($priceOutlier || $hugeTotal): ?>
                             <div style="font-size:11px;color:#b3261e;background:#ffebee;padding:6px 8px;border-radius:4px;margin-bottom:6px;font-weight:600">
                                 ⚠️ <?= current_locale() === 'am' ? 'ማስጠንቀቂያ፡ ' : 'Warning: ' ?><?php if ($priceOutlier): ?><?= current_locale() === 'am' ? 'የአንድ ዕቃ ዋጋ ' . number_format((float)$o['unit_price'], 2) . ' ብር ነው — ከዚህ በፊት ለዚህ ዕቃ የተከፈለው ከፍተኛ ዋጋ ' . number_format($prevMax, 2) . ' ብር ነው።' : 'Unit price ' . number_format((float)$o['unit_price'], 2) . ' ETB is over 5x the highest price ever paid for this item (' . number_format($prevMax, 2) . ' ETB).' ?><?php else: ?><?= current_locale() === 'am' ? 'ጠቅላላ ዋጋ ' . number_format((float)$o['total_amount'], 0) . ' ብር ነው — በጣም ከፍተኛ ነው።' : 'Total value ' . number_format((float)$o['total_amount'], 0) . ' ETB is very large.' ?><?php endif; ?> <?= current_locale() === 'am' ? 'ከማጽደቅዎ በፊት ያረጋግጡ።' : 'Verify before approving.' ?>
@@ -243,10 +258,14 @@ $prevPriceStmt = db()->prepare("SELECT COALESCE(MAX(unit_price), 0) FROM fin_pur
                                     🚚 <?= current_locale() === 'am' ? 'ወደ መጋዘን ላክ' : 'Send to Warehouse' ?>
                                 </button>
                             </form>
+                        <?php elseif ($o['status'] === 'pending_approval'): ?>
+                            <span class="text-muted" style="font-size:12px">⏳ <?= current_locale() === 'am' ? 'የስራ አስኪያጅ (GM) ማጽደቂያ ይጠብቃል' : 'Awaiting GM Approval' ?></span>
                         <?php elseif (in_array($o['status'], ['pending_receipt', 'sent_to_warehouse', 'sent'], true)): ?>
                             <span class="text-muted" style="font-size:12px">
-                                ⏳ <?= current_locale() === 'am' ? 'የርክክብ ማረጋገጫ ይጠብቃል &rarr; ' : 'Waiting for Storekeeper receipt &rarr; ' ?>
-                                <a href="<?= BASE_URL ?>/modules/warehouse/receiving.php" style="text-decoration:underline"><?= current_locale() === 'am' ? 'የርክክብ ገጽ' : 'Receiving Portal' ?></a>
+                                ⏳ <?= current_locale() === 'am' ? 'የመጋዘን ርክክብ ማረጋገጫ ይጠብቃል' : 'Waiting for Storekeeper receipt' ?>
+                                <?php if (has_role(['super_admin', 'general_manager', 'warehouse_keeper'])): ?>
+                                    &rarr; <a href="<?= BASE_URL ?>/modules/warehouse/receiving.php" style="text-decoration:underline"><?= current_locale() === 'am' ? 'የርክክብ ገጽ' : 'Receiving Portal' ?></a>
+                                <?php endif; ?>
                             </span>
                             <div style="font-size:11px;color:#b45309;background:#fef3c7;padding:3px 6px;border-radius:4px;margin-top:4px;font-weight:600;display:inline-block">
                                 🔒 <?= current_locale() === 'am' ? 'ክፍያ ተቆልፏል፡ እቃው በመጋዘን መረከቡ እስኪረጋገጥ ክፍያ አይፈቀድም' : 'Payment locked until Storekeeper confirms receipt' ?>

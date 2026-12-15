@@ -15,9 +15,12 @@ $dashboardRoutes = [
     'warehouse_keeper'        => url('/modules/warehouse/dashboard.php'),
     'finance_officer'         => url('/modules/finance/dashboard.php'),
     'hr_officer'              => url('/modules/employees/dashboard.php'),
-    'feed_production_manager' => url('/modules/feed_production/plots.php'),
+    'feed_production_manager' => url('/modules/feed_production/dashboard.php'),
     'veterinary_officer'      => url('/modules/veterinary/dashboard.php'),
     'distribution_officer'    => url('/modules/distribution/dispatches.php'),
+    'production_operator'     => url('/modules/production/dashboard.php'),
+    'production_verifier'     => url('/modules/production/dashboard.php'),
+    'production_manager'      => url('/modules/production/dashboard.php'),
     'field_worker'            => url('/modules/employees/self_service.php'),
 ];
 

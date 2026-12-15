@@ -136,6 +136,12 @@ if ($userRole === 'super_admin') {
                 ['url' => BASE_URL . '/modules/finance/staff_loans.php',      'label' => (current_locale()==='am'?'የሰራተኞች ብድርና ቅድመ ክፍያ':'Staff Loans & Advances'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/finance/contracts.php',        'label' => (current_locale()==='am'?'የሰራተኞች ኮንትራት ክፍያ':'Staff Contract Payments'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/finance/bank_debts.php',        'label' => (current_locale()==='am'?'የባንክ ዕዳና ብድር ቁጥጥር':'Bank Debts & Loans'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/purchasing.php',       'label' => (current_locale()==='am'?'የመጋዘን ግዢ ጥያቄዎችና ክፍያ':'Purchasing & POs'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/receivables.php',      'label' => (current_locale()==='am'?'ተሰብሳቢ ሂሳቦች':'Receivables'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/payables.php',         'label' => (current_locale()==='am'?'ተከፋይ ሂሳቦች':'Payables'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/cheques.php',          'label' => (current_locale()==='am'?'የቼክ ሂሳቦች':'Cheque Management'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/budget.php',           'label' => (current_locale()==='am'?'የበጀት እቅድና ቁጥጥር':'Budget Control'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/finance/ledger.php',           'label' => (current_locale()==='am'?'ጠቅላላ የሂሳብ መዝገብ (Ledger)':'General Ledger'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/finance/transfer.php',         'label' => (current_locale()==='am'?'የአካውንቶች ዝውውር':'Internal Transfers'), 'roles' => ['super_admin']],
             ]
         ],
@@ -157,7 +163,11 @@ if ($userRole === 'super_admin') {
                 ['url' => BASE_URL . '/modules/feed_production/dashboard.php',    'label' => (current_locale()==='am'?'የመኖ ሰብል ማሳዎች':'Feed Plots'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/feed_production/formulas.php',     'label' => (current_locale()==='am'?'የመኖ ቀመሮች':'Feed Formulas'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/feed_production/batches.php',      'label' => (current_locale()==='am'?'የመኖ ማምረቻ ባቾች':'Feed Batches'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/production/dashboard.php',     'label' => (current_locale()==='am'?'የወተት ማቀነባበሪያ (Production)':'Production Room'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/warehouse/dashboard.php',      'label' => (current_locale()==='am'?'የመጋዘን ክምችት ማጠቃለያ':'Warehouse Overview'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/warehouse/receiving.php',      'label' => (current_locale()==='am'?'የመጋዘን ርክክብ':'Warehouse Receiving'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/warehouse/requisitions.php',   'label' => (current_locale()==='am'?'የክፍሎች ዕቃ ጥያቄዎች':'Material Requisitions'), 'roles' => ['super_admin']],
+                ['url' => BASE_URL . '/modules/warehouse/stock.php',          'label' => (current_locale()==='am'?'የመጋዘን ክምችት ዝርዝር':'Stock Inventory'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/warehouse/purchasing.php',     'label' => (current_locale()==='am'?'የመጋዘን ግዢና ክምችት':'Warehouse Purchasing'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/distribution/dispatches.php',  'label' => (current_locale()==='am'?'ስርጭት እና ሽያጭ':'Distribution & Sales'), 'roles' => ['super_admin']],
                 ['url' => BASE_URL . '/modules/veterinary/dashboard.php',     'label' => (current_locale()==='am'?'የእንስሳት ጤና ማጠቃለያ':'Veterinary Overview'), 'roles' => ['super_admin']],
@@ -250,9 +260,9 @@ if ($userRole === 'super_admin') {
             'items' => [
                 ['url' => BASE_URL . '/modules/employees/dashboard.php',  'label' => t('nav.hr_dashboard', 'HR Dashboard'),       'roles' => ['general_manager', 'hr_officer']],
                 ['url' => BASE_URL . '/modules/employees/list.php',       'label' => t('nav.employees', 'Employees List'),        'roles' => ['general_manager', 'hr_officer']],
-                ['url' => BASE_URL . '/modules/employees/attendance.php', 'label' => t('nav.attendance', 'Staff Attendance'),    'roles' => ['general_manager', 'hr_officer', 'field_worker']],
+                ['url' => BASE_URL . '/modules/employees/attendance.php', 'label' => t('nav.attendance', 'Staff Attendance'),    'roles' => ['general_manager', 'hr_officer']],
                 ['url' => BASE_URL . '/modules/employees/leave.php',      'label' => t('nav.leave_requests', 'Leave Requests'), 'roles' => ['general_manager', 'hr_officer']],
-                ['url' => BASE_URL . '/modules/employees/tasks.php',      'label' => t('nav.tasks', 'Assigned Tasks'),           'roles' => ['general_manager', 'hr_officer', 'field_worker']],
+                ['url' => BASE_URL . '/modules/employees/tasks.php',      'label' => t('nav.tasks', 'Assigned Tasks'),           'roles' => ['general_manager', 'hr_officer']],
                 ['url' => BASE_URL . '/modules/employees/id_card.php',    'label' => t('nav.id_card', 'Digital ID Card'),        'roles' => null],
             ]
         ],
@@ -273,6 +283,8 @@ if ($userRole === 'super_admin') {
                 ['url' => BASE_URL . '/modules/finance/cheques.php',          'label' => (current_locale()==='am'?'የቼክ ሂሳቦችና እንቅስቃሴ':'Cheque Management'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/expenses.php',         'label' => (current_locale()==='am'?'ዕለታዊ ወጪዎች':'Daily Expenses'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/income_statement.php', 'label' => (current_locale()==='am'?'ቀላል የትርፍና ኪሳራ መግለጫ':'Simple Profit & Loss (P&L)'), 'roles' => ['general_manager', 'finance_officer']],
+                ['url' => BASE_URL . '/modules/finance/budget.php',           'label' => (current_locale()==='am'?'የበጀት እቅድና ቁጥጥር':'Budget Control'), 'roles' => ['general_manager', 'finance_officer']],
+                ['url' => BASE_URL . '/modules/finance/ledger.php',           'label' => (current_locale()==='am'?'ጠቅላላ የሂሳብ መዝገብ (Ledger)':'General Ledger'), 'roles' => ['general_manager', 'finance_officer']],
                 ['url' => BASE_URL . '/modules/finance/transfer.php',         'label' => (current_locale()==='am'?'የሂሳብ አካውንቶች ዝውውር':'Internal Transfers'), 'roles' => ['general_manager', 'finance_officer']],
             ]
         ],
@@ -281,7 +293,7 @@ if ($userRole === 'super_admin') {
             'items' => [
                 ['url' => BASE_URL . '/modules/admin/gm_dashboard.php',     'label' => t('nav.gm_overview', 'GM Overview'),           'roles' => ['general_manager']],
                 ['url' => BASE_URL . '/modules/reports.php',                'label' => t('nav.reports', 'Executive Reports'),          'roles' => ['general_manager']],
-                ['url' => BASE_URL . '/modules/module_reports.php',         'label' => t('nav.module_reports', 'Module Reports'),     'roles' => null],
+                ['url' => BASE_URL . '/modules/module_reports.php',         'label' => t('nav.module_reports', 'Module Reports'),     'roles' => ['general_manager', 'dairy_manager', 'poultry_manager', 'fish_manager', 'feed_production_manager', 'veterinary_officer', 'warehouse_keeper', 'distribution_officer', 'finance_officer', 'hr_officer']],
                 ['url' => BASE_URL . '/modules/employees/self_service.php', 'label' => t('nav.self_service', 'My Self-Service'),      'roles' => null],
                 ['url' => BASE_URL . '/modules/notifications.php',          'label' => t('nav.notifications', 'Notifications'),       'roles' => null],
                 ['url' => BASE_URL . '/modules/audit_log.php',              'label' => t('nav.audit_log', 'Audit Trail'),             'roles' => ['general_manager']],
@@ -303,6 +315,9 @@ $dashboardRoutes = [
     'feed_production_manager' => BASE_URL . '/modules/feed_production/dashboard.php',
     'veterinary_officer'      => BASE_URL . '/modules/veterinary/dashboard.php',
     'distribution_officer'    => BASE_URL . '/modules/distribution/dispatches.php',
+    'production_operator'     => BASE_URL . '/modules/production/dashboard.php',
+    'production_verifier'     => BASE_URL . '/modules/production/dashboard.php',
+    'production_manager'      => BASE_URL . '/modules/production/dashboard.php',
     'field_worker'            => BASE_URL . '/modules/employees/self_service.php',
 ];
 $targetDashboard = $dashboardRoutes[$user['role'] ?? ''] ?? BASE_URL . '/modules/employees/self_service.php';

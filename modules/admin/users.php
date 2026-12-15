@@ -69,8 +69,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_user'])) {
         );
         $stmt->execute([$name, $email, $hash, $role_id, $dept_id]);
         $newId = (int) db()->lastInsertId();
-        log_activity('admin', 'create', 'users', $newId, "New user registered: {$name}");
-        flash(current_locale() === 'am' ? "ተጠቃሚ '{$name}' በተሳካ ሁኔታ ተፈጥሯል። አሁን መግባት ይችላሉ።" : "User '{$name}' created successfully. They can now log in.");
+        // Automatically create linked employee profile for non-super_admin users so workers appear in HR & Self-Service Portal
+        $roleTitle = db()->prepare("SELECT name FROM roles WHERE id = ?");
+        $roleTitle->execute([$role_id]);
+        $roleSlug = (string)$roleTitle->fetchColumn();
+        if ($roleSlug === 'super_admin') {
+            log_activity('admin', 'create', 'users', $newId, "New super_admin user registered: {$name}");
+            flash(current_locale() === 'am' ? "ተጠቃሚ '{$name}' በተሳካ ሁኔታ ተፈጥሯል።" : "User '{$name}' created successfully.");
+        } else {
+            $jobTitleLabel = ucwords(str_replace('_', ' ', $roleSlug ?: 'Staff'));
+            $empLinked = false;
+            $empLinkErr = null;
+            for ($attempt = 0; $attempt < 3; $attempt++) {
+                try {
+                    $empNum = employee_generate_number();
+                    db()->prepare(
+                        "INSERT INTO employees (user_id, department_id, employee_number, full_name, job_title, employment_type, hire_date, status)
+                         VALUES (?, ?, ?, ?, ?, 'permanent', CURDATE(), 'active')"
+                    )->execute([$newId, $dept_id, $empNum, $name, $jobTitleLabel]);
+                    $empLinked = true;
+                    break;
+                } catch (PDOException $e) {
+                    $empLinkErr = $e->getMessage();
+                    $sqlState = (string)$e->getCode();
+                    $driverCode = (int)($e->errorInfo[1] ?? 0);
+                    if ($sqlState === '23000' || $driverCode === 1062) {
+                        continue; // retry employee_generate_number() on duplicate-key race
+                    }
+                    break;
+                } catch (Throwable $e) {
+                    $empLinkErr = $e->getMessage();
+                    break;
+                }
+            }
+            if ($empLinked) {
+                log_activity('admin', 'create', 'users', $newId, "New user registered and linked to employees: {$name}");
+                flash(current_locale() === 'am' ? "ተጠቃሚ '{$name}' ተፈጥሮ ከሰራተኞች መዝገብ (HR) ጋር በራስ-ሰር ተያይዟል።" : "User '{$name}' created and automatically linked to HR employee directory.");
+            } else {
+                log_activity('admin', 'warning', 'users', $newId, "User '{$name}' created, but automatic HR employee link failed: " . ($empLinkErr ?? 'unknown error'));
+                flash(current_locale() === 'am' ? "ተጠቃሚ '{$name}' ተፈጥሯል፣ ነገር ግን ከHR ሰራተኞች መዝገብ ጋር ማያያዝ አልተቻለም — እባክዎ በ Employees > Add በእጅ ያያይዙ።" : "User created, but the HR employee link failed — link manually in Employees > Add.", 'error');
+            }
+        }
         header('Location: ' . BASE_URL . '/modules/admin/users.php');
         exit;
     }

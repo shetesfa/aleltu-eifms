@@ -488,7 +488,7 @@ function openDeptModal(deptKey) {
     // Set Link to Finance Expenses page for this unit
     const finLink = document.getElementById('modalFinanceLink');
     if (finLink) {
-        finLink.href = BASE_URL . '/modules/finance/expenses.php?unit=' + encodeURIComponent(deptKey);
+        finLink.href = '<?= BASE_URL ?>/modules/finance/expenses.php?unit=' + encodeURIComponent(deptKey);
         finLink.innerText = 'በፋይናንስ ወጪ ገጽ ላይ «' + (d.name_am || d.name_en) + '» ዝርዝር ክፈት →';
     }
 

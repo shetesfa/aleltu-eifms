@@ -14,7 +14,8 @@ $status = $body['status'] ?? 'present';
 $notes  = trim($body['notes'] ?? '');
 
 if (!$empId) api_error('employee_id required');
-if (!in_array($status, ['present', 'absent', 'half_day', 'leave'], true)) api_error('Invalid status');
+if ($status === 'leave') $status = 'on_leave';
+if (!in_array($status, ['present', 'absent', 'half_day', 'on_leave'], true)) api_error('Invalid status');
 
 $emp = db()->query("SELECT id FROM employees WHERE id = {$empId} AND status = 'active'")->fetch();
 if (!$emp) api_error('Employee not found or inactive', 404);

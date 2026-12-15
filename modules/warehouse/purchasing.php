@@ -30,7 +30,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             create_notification(
                 current_locale() === 'am' ? "📦 አዲስ የመጋዘን ግዢ ጥያቄ፦ {$itemName} ({$quantity}) በፋይናንስ እንዲፈቀድ ተጠይቋል።" : "New warehouse purchase request: {$itemName} ({$quantity})",
                 ['finance_officer', 'general_manager', 'super_admin'],
-                BASE_URL . '/modules/warehouse/purchasing.php'
+                BASE_URL . '/modules/finance/purchasing.php'
             );
 
             log_activity('warehouse', 'create', 'fin_purchase_requests', (int)$reqId, "Warehouse direct purchase request for item #{$stockItemId} qty {$quantity}");

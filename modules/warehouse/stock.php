@@ -116,7 +116,7 @@ require_once __DIR__ . '/../../includes/header.php';
         <a href="<?= BASE_URL ?>/modules/warehouse/receiving.php" class="btn">📥 <?= current_locale() === 'am' ? 'ዕቃ ተቀበል / አስገባ' : 'Receive Stock' ?></a>
         <a href="<?= BASE_URL ?>/modules/warehouse/issue.php" class="btn secondary">📤 <?= current_locale() === 'am' ? 'ዕቃ ወጪ አድርግ' : 'Issue Stock' ?></a>
         <a href="<?= BASE_URL ?>/modules/warehouse/stock_adjust.php" class="btn secondary">⚖️ <?= current_locale() === 'am' ? 'ክምችት አስተካክል' : 'Stock Adjust' ?></a>
-        <a href="?export=csv" class="btn secondary">⬇️ <?= current_locale() === 'am' ? 'ኤክስፖርት (CSV)' : 'Export CSV' ?></a>
+        <a href="?<?= h(http_build_query(array_merge($_GET, ['export' => 'csv']))) ?>" class="btn secondary">⬇️ <?= current_locale() === 'am' ? 'ኤክስፖርት (CSV)' : 'Export CSV' ?></a>
     </div>
 </div>
 

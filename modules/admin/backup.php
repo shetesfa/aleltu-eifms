@@ -8,7 +8,7 @@ require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
 require_role(['super_admin']);
 
-if (isset($_GET['action']) && $_GET['action'] === 'download') {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'download') {
     csrf_verify();
     
     $pdo = db();
@@ -124,7 +124,7 @@ $dbSizeMb = round(((float)$dbSizeStmt->fetchColumn()) / (1024 * 1024), 2);
         </tr>
     </table>
 
-    <form method="get" action="<?= BASE_URL ?>/modules/admin/backup.php">
+    <form method="post" action="<?= BASE_URL ?>/modules/admin/backup.php">
         <?= csrf_field() ?>
         <input type="hidden" name="action" value="download">
         <button type="submit" class="btn" style="background:#1e5631;color:#fff;padding:10px 20px;font-size:15px;display:inline-flex;align-items:center;gap:8px">
