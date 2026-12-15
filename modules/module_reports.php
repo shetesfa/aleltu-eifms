@@ -54,9 +54,12 @@ $restrictMap = [
     'warehouse_keeper'        => ['warehouse', 'distribution'],
     'finance_officer'         => ['payroll', 'distribution'],
     'hr_officer'              => ['employees'],
+    'distribution_officer'    => ['distribution'],
 ];
 
-if (isset($restrictMap[$role])) {
+if (in_array($role, ['super_admin', 'general_manager'], true)) {
+    $allowedModules = $allPossibleModules;
+} elseif (isset($restrictMap[$role])) {
     $allowedModules = [];
     foreach ($restrictMap[$role] as $k) {
         if (isset($allPossibleModules[$k])) {
@@ -64,7 +67,7 @@ if (isset($restrictMap[$role])) {
         }
     }
 } else {
-    $allowedModules = $allPossibleModules;
+    $allowedModules = [];
 }
 
 if (!isset($allowedModules[$mod])) {
@@ -124,21 +127,22 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    JOIN employees e ON e.id = p.employee_id 
                                    LEFT JOIN departments d ON d.id = e.department_id
                                    JOIN fin_payroll_runs r ON r.id = p.payroll_run_id 
-                                   WHERE r.period_start >= ? AND r.period_end <= ? 
+                                   WHERE r.period_start <= ? AND r.period_end >= ? 
                                    ORDER BY r.id DESC, e.full_name");
-            $rows->execute([$from, $to]);
+            $rows->execute([$to, $from]);
             foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
             break;
 
         case 'employees':
-            fputcsv($out, ['Emp No', 'Full Name', 'Department', 'Job Title', 'Present Days', 'Absent Days']);
+            fputcsv($out, ['Emp No', 'Full Name', 'Department', 'Job Title', 'Present Days', 'Absent Days', 'On Leave Days']);
             $rows = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title, 
                                           COUNT(CASE WHEN a.status IN ('present','half_day') THEN 1 END) AS present_days, 
-                                          COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days 
+                                          COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days, 
+                                          COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days 
                                    FROM employees e 
                                    LEFT JOIN departments d ON d.id = e.department_id 
                                    LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date BETWEEN ? AND ? 
-                                   WHERE e.status = 'active' 
+                                   WHERE e.status IN ('active', 'on_leave') 
                                    GROUP BY e.id 
                                    ORDER BY e.full_name");
             $rows->execute([$from, $to]);
@@ -242,7 +246,7 @@ require_once __DIR__ . '/../includes/header.php';
         </div>
 
         <button class="btn" type="submit" style="padding:7px 16px;background:#1e5631;border-color:#1e5631">🔍 ሪፖርት አውጣ</button>
-        <a href="?module=<?= h($mod) ?>&from=<?= $from ?>&to=<?= $to ?>&export=csv" class="btn secondary" style="padding:7px 14px">⬇ <?= h(t('common.export_csv', 'Export CSV')) ?></a>
+        <a href="?module=<?= h($mod) ?>&from=<?= h($from) ?>&to=<?= h($to) ?>&export=csv" class="btn secondary" style="padding:7px 14px">⬇ <?= h(t('common.export_csv', 'Export CSV')) ?></a>
         <button class="btn secondary no-print" onclick="window.print();return false" style="padding:7px 14px">🖨 <?= h(t('common.print', 'Print')) ?></button>
 
         <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
@@ -438,9 +442,9 @@ elseif ($mod === 'payroll'):
                            JOIN employees e ON e.id = p.employee_id 
                            LEFT JOIN departments d ON d.id = e.department_id
                            JOIN fin_payroll_runs r ON r.id = p.payroll_run_id 
-                           WHERE r.period_start >= ? AND r.period_end <= ? 
+                           WHERE r.period_start <= ? AND r.period_end >= ? 
                            ORDER BY r.id DESC, e.full_name");
-    $stmt->execute([$from, $to]);
+    $stmt->execute([$to, $from]);
     $payRows = $stmt->fetchAll();
     $totalNet     = array_sum(array_column($payRows, 'net_pay'));
     $totalPaid    = array_sum(array_column($payRows, 'total_paid'));
@@ -483,11 +487,12 @@ elseif ($mod === 'employees'):
     $stmt = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title, 
                                   COUNT(CASE WHEN a.status IN ('present','half_day') THEN 1 END) AS present_days, 
                                   COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days, 
+                                  COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days, 
                                   COUNT(a.id) AS total_days 
                            FROM employees e 
                            LEFT JOIN departments d ON d.id = e.department_id
                            LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date BETWEEN ? AND ? 
-                           WHERE e.status = 'active' 
+                           WHERE e.status IN ('active', 'on_leave') 
                            GROUP BY e.id 
                            ORDER BY e.full_name");
     $stmt->execute([$from, $to]);
@@ -496,10 +501,10 @@ elseif ($mod === 'employees'):
 <div class="card">
     <h3>👥 <?= current_locale() === 'am' ? 'የሰራተኞች የስራ መገኘት አፈጻጸም' : 'Staff Attendance Performance' ?> — <?= eth_date($from) ?> <?= current_locale() === 'am' ? 'እስከ' : 'to' ?> <?= eth_date($to) ?></h3>
     <table>
-        <thead><tr><th><?= current_locale()==='am'?'መለያ ቁጥር':'Emp No' ?></th><th><?= current_locale()==='am'?'ሙሉ ስም':'Full Name' ?></th><th><?= current_locale()==='am'?'የስራ ክፍል':'Department' ?></th><th><?= current_locale()==='am'?'የስራ መደብ':'Job Title' ?></th><th><?= current_locale()==='am'?'የተገኙበት ቀን':'Present Days' ?></th><th><?= current_locale()==='am'?'የቀሩበት ቀን':'Absent Days' ?></th><th><?= current_locale()==='am'?'የመገኘት ምጣኔ':'Attendance Rate' ?></th></tr></thead>
+        <thead><tr><th><?= current_locale()==='am'?'መለያ ቁጥር':'Emp No' ?></th><th><?= current_locale()==='am'?'ሙሉ ስም':'Full Name' ?></th><th><?= current_locale()==='am'?'የስራ ክፍል':'Department' ?></th><th><?= current_locale()==='am'?'የስራ መደብ':'Job Title' ?></th><th><?= current_locale()==='am'?'የተገኙበት ቀን':'Present Days' ?></th><th><?= current_locale()==='am'?'የቀሩበት ቀን':'Absent Days' ?></th><th><?= current_locale()==='am'?'በፈቃድ (Leave)':'On Leave' ?></th><th><?= current_locale()==='am'?'የመገኘት ምጣኔ':'Attendance Rate' ?></th></tr></thead>
         <tbody>
         <?php foreach ($empRows as $r): ?>
-            <?php $pct = $r['total_days'] > 0 ? round($r['present_days'] / $r['total_days'] * 100, 1) : 100; ?>
+            <?php $rateDenom = (int)$r['present_days'] + (int)$r['absent_days']; $pct = $rateDenom > 0 ? round($r['present_days'] / $rateDenom * 100, 1) : 100; // approved leave days do not lower the attendance rate ?>
             <tr>
                 <td><code><?= h($r['employee_number']) ?></code></td>
                 <td><strong><?= h($r['full_name']) ?></strong></td>
@@ -507,6 +512,7 @@ elseif ($mod === 'employees'):
                 <td><?= h($r['job_title'] ?: '—') ?></td>
                 <td><span class="badge milking"><?= (int)$r['present_days'] ?> days</span></td>
                 <td><?= $r['absent_days'] > 0 ? '<span class="badge sold">'.((int)$r['absent_days']).'</span>' : '0' ?></td>
+                <td><?= $r['leave_days'] > 0 ? '<span class="badge dry">'.((int)$r['leave_days']).'</span>' : '0' ?></td>
                 <td>
                     <div style="display:flex;align-items:center;gap:8px">
                         <div style="background:#dfe5dd;border-radius:4px;height:8px;width:100px">
@@ -517,7 +523,7 @@ elseif ($mod === 'employees'):
                 </td>
             </tr>
         <?php endforeach; ?>
-        <?php if (empty($empRows)): ?><tr><td colspan="7" class="text-muted">No staff attendance data found.</td></tr><?php endif; ?>
+        <?php if (empty($empRows)): ?><tr><td colspan="8" class="text-muted">No staff attendance data found.</td></tr><?php endif; ?>
         </tbody>
     </table>
 </div>

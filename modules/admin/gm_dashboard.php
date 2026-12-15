@@ -15,7 +15,7 @@ $sickCows = (int) db()->query("SELECT COUNT(*) FROM dairy_cows WHERE is_sick = 1
 
 $activeFlocks = (int) db()->query("SELECT COUNT(*) FROM poultry_flocks WHERE status = 'active'")->fetchColumn();
 $totalBirds = (int) db()->query("SELECT COALESCE(SUM(initial_population - cumulative_mortality - cumulative_culled_sold + cumulative_transfers_in), 0) FROM poultry_flocks WHERE status = 'active'")->fetchColumn();
-$todayEggs = (int) db()->query("SELECT COALESCE(SUM(whole_count), 0) FROM poultry_egg_collections WHERE collection_date = CURDATE()")->fetchColumn();
+$todayEggs = (int) db()->query("SELECT COALESCE(SUM(whole_count + cracked_count), 0) FROM poultry_egg_collections WHERE collection_date = CURDATE()")->fetchColumn();
 
 $fishPonds = (int) db()->query("SELECT COUNT(*) FROM fish_ponds WHERE status IN ('stocked','partially_harvested')")->fetchColumn();
 $totalFish = (int) db()->query("SELECT COALESCE(SUM(stocking_quantity - cumulative_mortality), 0) FROM fish_stocks WHERE status = 'active'")->fetchColumn();
@@ -26,14 +26,18 @@ $pendingMaterialReqs = (int) db()->query("SELECT COUNT(*) FROM dept_material_req
 
 $cash = finance_cash_position();
 $pendingPOs = (int) db()->query("SELECT COUNT(*) FROM fin_purchase_orders WHERE status = 'pending_approval'")->fetchColumn();
+$pendingExpenses = (int) db()->query("SELECT COUNT(*) FROM fin_expenses WHERE status = 'pending'")->fetchColumn();
 $activeEmployees = (int) db()->query("SELECT COUNT(*) FROM employees WHERE status = 'active'")->fetchColumn();
 $todayPresent = (int) db()->query("SELECT COUNT(DISTINCT employee_id) FROM attendance WHERE attendance_date = CURDATE() AND status = 'present'")->fetchColumn();
-$pendingLeaves = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status = 'pending'")->fetchColumn();
+$pendingLeaves = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status IN ('pending', 'manager_approved')")->fetchColumn();
 
 // Pending Action Items for General Manager
 $pendingItems = [];
 if ($pendingPOs > 0) {
     $pendingItems[] = ['label' => "{$pendingPOs} Purchase Orders pending approval", 'url' => BASE_URL . '/modules/finance/purchasing.php', 'type' => 'finance'];
+}
+if ($pendingExpenses > 0) {
+    $pendingItems[] = ['label' => "{$pendingExpenses} Expenses awaiting GM approval", 'url' => BASE_URL . '/modules/finance/expenses.php?status=pending', 'type' => 'finance'];
 }
 if ($pendingLeaves > 0) {
     $pendingItems[] = ['label' => "{$pendingLeaves} Staff leave requests awaiting decision", 'url' => BASE_URL . '/modules/employees/leave.php', 'type' => 'hr'];
@@ -426,6 +430,9 @@ $deptProf = finance_department_profitability($filterStart, $filterEnd);
 
 <script>
 const deptData = <?= json_encode($deptProf['departments'], JSON_UNESCAPED_UNICODE) ?>;
+function escHtml(v) {
+    return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 function openDeptModal(deptKey) {
     const d = deptData[deptKey];
@@ -472,14 +479,14 @@ function openDeptModal(deptKey) {
             }
 
             tr.innerHTML = `
-                <td style="padding:8px;white-space:nowrap">${r.date || '—'}</td>
-                <td style="padding:8px"><strong>${r.item || '—'}</strong></td>
-                <td style="padding:8px">${r.quantity || '—'}</td>
-                <td style="padding:8px;max-width:200px">${r.destination || '—'}</td>
+                <td style="padding:8px;white-space:nowrap">${escHtml(r.date || '—')}</td>
+                <td style="padding:8px"><strong>${escHtml(r.item || '—')}</strong></td>
+                <td style="padding:8px">${escHtml(r.quantity || '—')}</td>
+                <td style="padding:8px;max-width:200px">${escHtml(r.destination || '—')}</td>
                 <td style="padding:8px;text-align:right"><strong>${Number(r.total_amount).toLocaleString(undefined, {minimumFractionDigits:2})}</strong></td>
                 <td style="padding:8px;text-align:right;color:#2e7d32">${Number(r.cash_paid).toLocaleString(undefined, {minimumFractionDigits:2})}</td>
                 <td style="padding:8px;text-align:right;color:#e65100;font-weight:${r.credit_unpaid > 0 ? '700' : 'normal'}">${Number(r.credit_unpaid).toLocaleString(undefined, {minimumFractionDigits:2})}</td>
-                <td style="padding:8px">${statusBadge} ${r.notes ? '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">'+r.notes+'</div>' : ''}</td>
+                <td style="padding:8px">${statusBadge} ${r.notes ? '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">'+escHtml(r.notes)+'</div>' : ''}</td>
             `;
             revTbody.appendChild(tr);
         });
@@ -515,13 +522,13 @@ function openDeptModal(deptKey) {
             tr.style.borderBottom = '1px solid var(--border)';
             const wType = typeLabels[e.withdrawal_type] || e.withdrawal_type || 'መደበኛ ወጪ';
             tr.innerHTML = `
-                <td style="padding:8px;white-space:nowrap">${e.date || '—'}</td>
-                <td style="padding:8px"><strong>${e.category || '—'}</strong><div style="font-size:11px;color:var(--text-muted)">${e.description || ''}</div></td>
-                <td style="padding:8px"><span class="badge" style="font-size:11px">${wType}</span></td>
-                <td style="padding:8px">${e.recipient || '—'}</td>
-                <td style="padding:8px;color:var(--text-muted);font-size:11.5px">${e.bank_name || 'ዋና ካዝና'}</td>
+                <td style="padding:8px;white-space:nowrap">${escHtml(e.date || '—')}</td>
+                <td style="padding:8px"><strong>${escHtml(e.category || '—')}</strong><div style="font-size:11px;color:var(--text-muted)">${escHtml(e.description || '')}</div></td>
+                <td style="padding:8px"><span class="badge" style="font-size:11px">${escHtml(wType)}</span></td>
+                <td style="padding:8px">${escHtml(e.recipient || '—')}</td>
+                <td style="padding:8px;color:var(--text-muted);font-size:11.5px">${escHtml(e.bank_name || 'ዋና ካዝና')}</td>
                 <td style="padding:8px;text-align:right;color:#c62828;font-weight:700">${Number(e.amount).toLocaleString(undefined, {minimumFractionDigits:2})}</td>
-                <td style="padding:8px"><span class="badge" style="background:#e8f5e9;color:#2e7d32">${e.status || 'ጸድቋል'}</span></td>
+                <td style="padding:8px"><span class="badge" style="background:#e8f5e9;color:#2e7d32">${escHtml(e.status || 'ጸድቋል')}</span></td>
             `;
             expTbody.appendChild(tr);
         });
