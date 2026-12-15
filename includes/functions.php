@@ -302,13 +302,13 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
         db()->prepare("INSERT INTO dairy_milk_transfers (milking_session_id, warehouse_id, stock_item_id, quantity_liters, stock_batch_id, transferred_by) VALUES (?, ?, ?, ?, ?, ?)")
             ->execute([$sessionId, $warehouseId, $rawMilkItemId, $netTransfer, $stockBatchId, $userId]);
 
-        // Also record store receiving tracking entry
-        $dispatchCode = 'MILK-' . $sessionId . '-' . date('Ymd') . '-' . rand(1000, 9999);
+        // Record store receiving tracking entry as 'stored' (stock_receive already posted above; avoids 2x double-count on confirmation)
+        $dispatchCode = 'MILK-' . $sessionId . '-' . date('Ymd') . '-' . random_int(1000, 9999);
         $desc = "Daily Milking ({$sessionType} session, {$sessionDate}): Gross {$grossTotal}L, Calf Consumed {$calfLiters}L, Net to Store {$netTransfer}L";
         $stmt = db()->prepare(
             "INSERT INTO wh_store_receiving
-             (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, sent_by, status)
-             VALUES (?, 'dairy', ?, ?, ?, ?, ?, 'pending_receipt')"
+             (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, received_quantity, status, sent_by, received_by, received_at)
+             VALUES (?, 'dairy', ?, ?, ?, ?, ?, 'stored', ?, ?, NOW())"
         );
         $stmt->execute([
             $dispatchCode,
@@ -316,6 +316,8 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
             $warehouseId,
             $rawMilkItemId,
             $netTransfer,
+            $netTransfer,
+            $userId,
             $userId
         ]);
     }
@@ -758,17 +760,6 @@ function poultry_daily_egg_status(string $date): array
 
 function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $notes = ''): array
 {
-    $status = poultry_daily_egg_status($date);
-    $pendingWhole = $status['pending_whole'];
-
-    if ($pendingWhole <= 0) {
-        throw new RuntimeException(
-            current_locale() === 'am'
-                ? 'ወደ መጋዘን የሚላክ ያልተላለፈ ጤናማ ዕንቁላል የለም (ወይም አስቀድሞ ተላልፏል)።'
-                : 'No pending whole eggs found to transfer for this date (or already transferred).'
-        );
-    }
-
     $eggItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'EGG-TABLE-01' OR name LIKE '%ዕንቁላል%' OR name LIKE '%Egg%' LIMIT 1")->fetch();
     $eggItemId = $eggItem ? (int)$eggItem['id'] : 2;
     $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
@@ -779,12 +770,34 @@ function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $
         $ownsTx = true;
     }
     try {
+        // Lock pending egg rows for this date inside the transaction to prevent double-click double-counting
+        $lockStmt = db()->prepare(
+            "SELECT id, whole_count FROM poultry_egg_collections
+             WHERE collection_date = ? AND transferred_at IS NULL FOR UPDATE"
+        );
+        $lockStmt->execute([$date]);
+        $pendingRows = $lockStmt->fetchAll();
+
+        $pendingWhole = 0;
+        foreach ($pendingRows as $pr) {
+            $pendingWhole += (int)$pr['whole_count'];
+        }
+        $roundsCount = count($pendingRows);
+
+        if ($pendingWhole <= 0) {
+            throw new RuntimeException(
+                current_locale() === 'am'
+                    ? 'ወደ መጋዘን የሚላክ ያልተላለፈ ጤናማ ዕንቁላል የለም (ወይም አስቀድሞ ተላልፏል)።'
+                    : 'No pending whole eggs found to transfer for this date (or already transferred).'
+            );
+        }
+
         // 1. Receive into warehouse stock batch and sync total
         stock_receive($warehouseId, $eggItemId, (float)$pendingWhole, 'poultry', null, 'egg_daily_transfer_' . str_replace('-', '', $date), 0.0);
 
         // 2. Insert store receiving tracking entry
-        $dispatchCode = 'EGG-DAY-' . date('Ymd', strtotime($date)) . '-' . rand(100, 999);
-        $desc = "Daily Eggs Transfer ({$date}): {$pendingWhole} whole eggs across {$status['rounds_count']} rounds" . ($notes ? " - {$notes}" : "");
+        $dispatchCode = 'EGG-DAY-' . date('Ymd', strtotime($date)) . '-' . random_int(100, 999);
+        $desc = "Daily Eggs Transfer ({$date}): {$pendingWhole} whole eggs across {$roundsCount} rounds" . ($notes ? " - {$notes}" : "");
         $stmt = db()->prepare(
             "INSERT INTO wh_store_receiving
              (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, received_quantity, status, sent_by, received_by, received_at)
@@ -819,7 +832,7 @@ function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $
 
         return [
             'total_whole'   => $pendingWhole,
-            'rounds_count'  => $status['rounds_count'],
+            'rounds_count'  => $roundsCount,
             'dispatch_code' => $dispatchCode
         ];
     } catch (Throwable $e) {
@@ -2116,38 +2129,47 @@ function fish_record_water_quality(int $pondId, array $data): void
     }
 }
 
-function fish_log_feeding(int $fishStockId, float $quantityKg, string $feedType): void
+function fish_log_feeding(int $fishStockId, float $quantityKg, string $feedType, ?string $feedDate = null): bool
 {
-    $stock = db()->query("SELECT * FROM fish_stocks WHERE id = " . (int)$fishStockId)->fetch();
+    $stockStmt = db()->prepare("SELECT * FROM fish_stocks WHERE id = ?");
+    $stockStmt->execute([$fishStockId]);
+    $stock = $stockStmt->fetch();
     if (!$stock) throw new RuntimeException("Fish stock not found.");
+
+    $feedTimestamp = ($feedDate && preg_match('/^\d{4}-\d{2}-\d{2}$/', $feedDate))
+        ? ($feedDate . ' ' . date('H:i:s'))
+        : date('Y-m-d H:i:s');
 
     $ownsTx = false;
     if (!db()->inTransaction()) {
         db()->beginTransaction();
         $ownsTx = true;
     }
+    $stockDeducted = false;
     try {
         $stmt = db()->prepare(
             "INSERT INTO fish_feeding_logs (fish_stock_id, scheduled_at, completed_at, quantity_kg, feed_type, status)
-             VALUES (?, NOW(), NOW(), ?, ?, 'completed')"
+             VALUES (?, ?, ?, ?, ?, 'completed')"
         );
-        $stmt->execute([$fishStockId, $quantityKg, $feedType ?: null]);
+        $stmt->execute([$fishStockId, $feedTimestamp, $feedTimestamp, $quantityKg, $feedType ?: null]);
 
         // Fish feed stock item ID 6 (FEED-FISH-01)
         $feedItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'FEED-FISH-01' OR (product_class = 'feed' AND name LIKE '%ዓሳ%') LIMIT 1")->fetch();
         $feedItemId = $feedItem ? (int)$feedItem['id'] : 6;
         
-        // Deduct feed from warehouse
+        // Deduct feed from warehouse; log warning if warehouse stock is insufficient
         try {
             store_issue_stock(1, $feedItemId, $quantityKg, 'fish', 'fish_feeding', $fishStockId);
+            $stockDeducted = true;
         } catch (Throwable $e) {
-            // Degrade gracefully if warehouse doesn't have sufficient stock for testing
+            log_activity('fish', 'warning', 'fish_feeding_logs', $fishStockId, "Fed {$quantityKg}kg {$feedType} — warehouse deduction skipped: " . $e->getMessage());
         }
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
         }
         log_activity('fish', 'create', 'fish_feeding_logs', $fishStockId, "Fed {$quantityKg}kg {$feedType}");
+        return $stockDeducted;
     } catch (Throwable $e) {
         if ($ownsTx && db()->inTransaction()) {
             db()->rollBack();
@@ -2240,12 +2262,22 @@ function fish_estimated_biomass_kg(array $stock): float
 // grade/type dropdown; grade is not tracked anymore per client request.
 function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $isFinalHarvest, int $stockItemId): void
 {
+    if ($quantityKg <= 0) {
+        throw new InvalidArgumentException(current_locale() === 'am' ? 'የምርት መጠን ከ 0 በላይ መሆን አለበት።' : 'Harvest quantity must be greater than zero.');
+    }
+    $itemChk = db()->prepare("SELECT id, name FROM wh_stock_items WHERE id = ? LIMIT 1");
+    $itemChk->execute([$stockItemId]);
+    $stockItem = $itemChk->fetch();
+    if (!$stockItem) {
+        throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የዓሣ ክምችት ዕቃ አልተመረጠም።' : 'Valid fish stock item is required.');
+    }
+
+    $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+    $warehouseId = resolve_warehouse_for_item($stockItemId);
+
     db()->beginTransaction();
     try {
-        // Lock the stock row before checking against estimated biomass (same
-        // rationale as the mortality fixes above) so two concurrent harvest
-        // entries can't both pass the "doesn't exceed biomass" check against
-        // the same stale figure — §31's "❌ impossible harvest".
+        // Lock the stock row before checking against estimated biomass
         $stock = db()->prepare("SELECT * FROM fish_stocks WHERE id = ? FOR UPDATE");
         $stock->execute([$fishStockId]);
         $stock = $stock->fetch();
@@ -2264,7 +2296,7 @@ function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $i
 
         db()->prepare(
             "INSERT INTO fish_harvest_records (fish_stock_id, harvest_date, quantity_kg, grade, type, recorded_by) VALUES (?, ?, ?, NULL, ?, ?)"
-        )->execute([$fishStockId, $date, $quantityKg, $type, (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)]);
+        )->execute([$fishStockId, $date, $quantityKg, $type, $userId]);
 
         db()->prepare("UPDATE fish_stocks SET cumulative_harvested_kg = cumulative_harvested_kg + ? WHERE id = ?")
             ->execute([$quantityKg, $fishStockId]);
@@ -2276,16 +2308,30 @@ function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $i
             db()->prepare("UPDATE fish_ponds SET status = 'partially_harvested' WHERE id = ?")->execute([$stock['pond_id']]);
         }
 
+        // Atomically credit warehouse stock inside the same transaction (stock_receive participates in active tx)
+        stock_receive($warehouseId, $stockItemId, $quantityKg, 'fish', null, 'fish_harvest_' . $fishStockId, 0.0);
+
+        // Record tracking entry in wh_store_receiving as 'stored' (matching dairy & poultry)
+        $dispatchCode = 'FISH-' . $fishStockId . '-' . date('Ymd', strtotime($date)) . '-' . random_int(100, 999);
+        $desc = "Fish Harvest ({$type}, {$date}): {$quantityKg}kg {$stock['species']}";
+        db()->prepare(
+            "INSERT INTO wh_store_receiving
+             (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, received_quantity, status, sent_by, received_by, received_at)
+             VALUES (?, 'fish', ?, ?, ?, ?, ?, 'stored', ?, ?, NOW())"
+        )->execute([$dispatchCode, $desc, $warehouseId, $stockItemId, $quantityKg, $quantityKg, $userId, $userId]);
+
         db()->commit();
     } catch (Throwable $e) {
-        db()->rollBack();
+        if (db()->inTransaction()) db()->rollBack();
         throw $e;
     }
 
-    // Outside the transaction: stock_receive() manages its own (PDO doesn't nest).
-    $warehouseId = resolve_warehouse_for_item($stockItemId);
-    stock_receive($warehouseId, $stockItemId, $quantityKg, 'fish');
-    log_activity('fish', 'create', 'fish_harvest_records', $fishStockId, "Harvested {$quantityKg}kg, moved to warehouse");
+    notify_targeted(
+        'warehouse',
+        "Fish harvest ({$quantityKg}kg {$stockItem['name']}) received into Warehouse inventory ({$dispatchCode}).",
+        'high', null, 8, null, BASE_URL . '/modules/warehouse/stock.php'
+    );
+    log_activity('fish', 'create', 'fish_harvest_records', $fishStockId, "Harvested {$quantityKg}kg, moved to warehouse ({$dispatchCode})");
 }
 
 /* ===================== FEED PRODUCTION (SAD section 5.4) ===================== */
@@ -3398,12 +3444,14 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
         }
         
         // Derive unit_cost from the linked PO so inventory valuation works.
-        // PO total_price / quantity = cost per unit. Falls back to 0 if not a purchase.
+        // PO total_amount / quantity = cost per unit. Falls back to 0 if not a purchase.
         $unitCost = 0.0;
         if (!empty($row['source_reference']) && preg_match('/PO#(\d+)/', $row['source_reference'], $m)) {
-            $po = db()->query("SELECT total_price, quantity FROM fin_purchase_orders WHERE id = " . (int)$m[1])->fetch();
+            $poStmt = db()->prepare("SELECT total_amount, quantity FROM fin_purchase_orders WHERE id = ?");
+            $poStmt->execute([(int)$m[1]]);
+            $po = $poStmt->fetch();
             if ($po && (float)$po['quantity'] > 0) {
-                $unitCost = round((float)$po['total_price'] / (float)$po['quantity'], 4);
+                $unitCost = round((float)$po['total_amount'] / (float)$po['quantity'], 4);
             }
         }
 
@@ -3420,20 +3468,24 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
         if (!empty($row['material_request_id'])) {
             $matReqId = (int) $row['material_request_id'];
             if ($postAction === 'send_to_dept') {
-                db()->prepare("UPDATE dept_material_requests SET issued_quantity = issued_quantity + ?, status = 'sent_to_department' WHERE id = ?")
-                    ->execute([$receivedQty, $matReqId]);
+                // Fetch requesting department (business_unit + id) so we issue stock out of warehouse cleanly (no phantom stock)
+                $mrStmt = db()->prepare("SELECT d.name AS dept_name, d.id AS dept_id, d.business_unit AS dept_unit_tag FROM dept_material_requests mr JOIN departments d ON d.id = mr.department_id WHERE mr.id = ?");
+                $mrStmt->execute([$matReqId]);
+                $matReq = $mrStmt->fetch();
+                $deptUnitTag = ($matReq && !empty($matReq['dept_unit_tag'])) ? $matReq['dept_unit_tag'] : 'general_overhead';
+
+                $issueRes = store_issue_stock((int)$row['warehouse_id'], (int)$row['stock_item_id'], $receivedQty, $deptUnitTag, 'dept_material_requests', $matReqId);
+                $uCost = $issueRes['weighted_unit_cost'] ?? $unitCost;
+                $tCost = $issueRes['total_cost'] ?? round($receivedQty * $unitCost, 2);
+
+                db()->prepare("UPDATE dept_material_requests SET issued_quantity = issued_quantity + ?, status = 'sent_to_department', unit_cost = ?, total_cost = total_cost + ? WHERE id = ?")
+                    ->execute([$receivedQty, $uCost, $tCost, $matReqId]);
                 
-                // Get requesting department to send alert
-                $matReq = db()->query("SELECT d.name AS dept_name, d.id AS dept_id FROM dept_material_requests mr JOIN departments d ON d.id = mr.department_id WHERE mr.id = {$matReqId}")->fetch();
                 if ($matReq) {
-                    $deptName = strtolower($matReq['dept_name'] ?? '');
-                    $deptUrl = BASE_URL . '/modules/dairy/material_request.php';
-                    if (str_contains($deptName, 'poultry') || str_contains($deptName, 'ዶሮ')) {
-                        $deptUrl = BASE_URL . '/modules/poultry/material_request.php';
-                    } elseif (str_contains($deptName, 'fish') || str_contains($deptName, 'ዓሳ') || str_contains($deptName, 'ዓሣ')) {
-                        $deptUrl = BASE_URL . '/modules/fish/material_request.php';
-                    }
-                    notify_targeted('warehouse', "መጋዘን {$receivedQty} {$row['item_name']} ለክፍልዎ ልኳል። እባክዎ ርክክቡን ያረጋግጡ።", 'high', null, null, (int)$matReq['dept_id'], $deptUrl);
+                    $deptUrl = in_array($deptUnitTag, ['dairy', 'poultry', 'fish'], true)
+                        ? BASE_URL . "/modules/{$deptUnitTag}/material_request.php"
+                        : BASE_URL . '/modules/warehouse/requisitions.php';
+                    notify_targeted($deptUnitTag, "መጋዘን {$receivedQty} {$row['item_name']} ለክፍልዎ ልኳል። እባክዎ ርክክቡን ያረጋግጡ።", 'high', null, null, (int)$matReq['dept_id'], $deptUrl);
                 }
             }
         }

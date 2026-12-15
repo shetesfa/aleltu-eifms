@@ -21,6 +21,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
         if (isset($_POST['stock_pond'])) {
+            require_role(['super_admin', 'general_manager', 'fish_manager']);
             fish_stock_pond($pondId, $_POST['species'], $_POST['stocking_date'], (int) $_POST['stocking_quantity'], $_POST['stocking_density_per_sq_m'] !== '' ? (float) $_POST['stocking_density_per_sq_m'] : null);
             flash(current_locale() === 'am' ? '✓ ዓሣ ወደ ኩሬው በተሳካ ሁኔታ ተለቋል።' : 'Pond stocked successfully.');
         } elseif (isset($_POST['feed_stock_id'])) {
@@ -40,6 +41,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 flash(current_locale() === 'am' ? '✓ የዓሣ እድገት ናሙና መረጃ ተመዝግቧል።' : 'Growth sample recorded.');
             }
         } elseif (isset($_POST['harvest_stock_id'])) {
+            require_role(['super_admin', 'general_manager', 'fish_manager']);
             fish_harvest(
                 (int) $_POST['harvest_stock_id'],
                 $_POST['harvest_date'],
@@ -71,9 +73,7 @@ $items = db()->query("SELECT id, name, sku FROM wh_stock_items WHERE (sku LIKE '
 if (empty($items)) {
     $items = db()->query("SELECT id, name, sku FROM wh_stock_items WHERE sku LIKE 'FISH%' OR name LIKE '%ዓሳ%' OR name LIKE '%ዓሣ%' OR name LIKE '%Fish%'")->fetchAll();
 }
-if (empty($items)) {
-    $items = db()->query("SELECT id, name, sku FROM wh_stock_items LIMIT 5")->fetchAll();
-}
+// Do not fall back to arbitrary non-fish stock items (e.g., Raw Milk or Feed)
 
 $feedLogs = [];
 $mortalityLogs = [];

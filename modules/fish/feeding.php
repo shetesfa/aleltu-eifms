@@ -19,13 +19,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException('Feed type is required.');
             }
 
-            $stockId = (int) db()->query("SELECT id FROM fish_stocks WHERE pond_id = {$pondId} AND status = 'active' LIMIT 1")->fetchColumn();
+            $stStmt = db()->prepare("SELECT id FROM fish_stocks WHERE pond_id = ? AND status = 'active' LIMIT 1");
+            $stStmt->execute([$pondId]);
+            $stockId = (int) $stStmt->fetchColumn();
             if ($stockId > 0) {
-                fish_log_feeding($stockId, $quantityKg, $feedType);
+                $deducted = fish_log_feeding($stockId, $quantityKg, $feedType, $feedDate);
+                if ($deducted) {
+                    flash(current_locale() === 'am' ? '✓ የዓሳ መመገቢያ ተመዝግቦ ከመጋዘን ክምችት ተቀንሷል።' : 'Fish feeding recorded and deducted from warehouse stock.');
+                } else {
+                    flash(current_locale() === 'am' ? '✓ የዓሳ መመገቢያ ተመዝግቧል (ማስጠንቀቂያ፦ በመጋዘን በቂ የዓሣ መኖ ስላልነበረ ከክምችት አልተቀነሰም)።' : 'Fish feeding recorded (Warning: insufficient warehouse fish feed stock — warehouse was not deducted).');
+                }
             } else {
                 log_activity('fish', 'feeding', 'fish_ponds', $pondId, "Fed {$quantityKg}kg of {$feedType} on {$feedDate}");
+                flash(current_locale() === 'am' ? '✓ የዓሳ መመገቢያ ተመዝግቧል።' : 'Fish feeding recorded successfully.');
             }
-            flash(current_locale() === 'am' ? '✓ የዓሳ መመገቢያ ተመዝግቧል።' : 'Fish feeding recorded successfully.');
         }
         header("Location: " . BASE_URL . "/modules/fish/feeding.php");
         exit;
@@ -44,13 +51,14 @@ $ponds = db()->query(
      ORDER BY p.name"
 )->fetchAll();
 
-// Get recent feeding records from audit_log
+// Get recent feeding records directly from fish_feeding_logs (joined to ponds)
 $recentFeedings = db()->query(
-    "SELECT al.*, p.name AS pond_name
-     FROM audit_log al
-     LEFT JOIN fish_ponds p ON p.id = al.record_id
-     WHERE al.module = 'fish' AND al.action = 'feeding'
-     ORDER BY al.created_at DESC LIMIT 20"
+    "SELECT fl.id AS record_id, fl.completed_at AS created_at, p.name AS pond_name,
+            CONCAT(fl.quantity_kg, ' kg — ', COALESCE(fl.feed_type, 'Fish Feed')) AS details
+     FROM fish_feeding_logs fl
+     JOIN fish_stocks s ON s.id = fl.fish_stock_id
+     JOIN fish_ponds p ON p.id = s.pond_id
+     ORDER BY fl.completed_at DESC, fl.id DESC LIMIT 20"
 )->fetchAll();
 
 require_once __DIR__ . '/../../includes/header.php';

@@ -29,7 +29,7 @@ if (!$cow) {
     echo '<div class="card">
         <h2>📋 Cow Full History</h2>
         <p class="text-muted">No registered cows found in the database.</p>
-        <a href="<?= BASE_URL ?>/modules/dairy/cow_add.php" class="btn">+ Register New Cow</a>
+        <a href="' . h(BASE_URL . '/modules/dairy/cow_add.php') . '" class="btn">+ Register New Cow</a>
     </div>';
     require_once __DIR__ . '/../../includes/footer.php';
     exit;

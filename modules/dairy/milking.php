@@ -16,6 +16,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
         if (isset($_POST['close_session'])) {
+            require_role(['super_admin', 'general_manager', 'dairy_manager']);
             $sessType = $_POST['close_session_type'] ?? $type;
             $sessionId = milking_open_session($date, $sessType);
             $calfLiters = (float) ($_POST['calf_liters'] ?? 0.0);
