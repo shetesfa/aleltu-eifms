@@ -54,21 +54,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
         if (isset($_POST['pay_all_pending_salary'])) {
+            require_role(['super_admin', 'general_manager', 'finance_officer']);
             $bankAccId = (int)($_POST['bank_account_id'] ?? 0);
             $accName = 'Cash';
             if ($bankAccId > 0) {
-                $acc = db()->query("SELECT bank_name FROM fin_bank_accounts WHERE id = {$bankAccId}")->fetch();
+                $accStmt = db()->prepare("SELECT bank_name FROM fin_bank_accounts WHERE id = ?");
+                $accStmt->execute([$bankAccId]);
+                $acc = $accStmt->fetch();
                 if ($acc) $accName = $acc['bank_name'];
             }
 
+            $paidCount = 0;
             foreach ($payslips as $ps) {
-                $rem = max(0, (float)$ps['net_pay'] - (float)$ps['total_paid']);
+                if (($ps['run_status'] ?? '') !== 'finalized') {
+                    continue;
+                }
+                $rem = max(0, round((float)$ps['net_pay'] - (float)$ps['total_paid'], 2));
                 if ($rem > 0.01) {
                     payroll_record_payment((int)$ps['id'], $rem, $accName, "የስራ መልቀቂያ ሙሉ ቀሪ ደመወዝ ማወራረጃ", current_user()['id'], $bankAccId);
+                    $paidCount++;
                 }
             }
 
-            flash(current_locale() === 'am' ? '✓ ሁሉም ያልተከፈሉ ቀሪ ደመወዞች ሙሉ በሙሉ ተከፍለው ክሊራንሱ ተጠናቋል!' : 'All pending salaries fully disbursed and settled.');
+            if ($paidCount === 0) {
+                flash(current_locale() === 'am' ? 'የጸደቀ (Finalized) ያልተከፈለ ቀሪ ደመወዝ አልተገኘም።' : 'No unpaid finalized payslips to settle.', 'error');
+            } else {
+                flash(current_locale() === 'am' ? '✓ ሁሉም ያልተከፈሉ ቀሪ ደመወዞች ሙሉ በሙሉ ተከፍለው ክሊራንሱ ተጠናቋል!' : 'All pending finalized salaries fully disbursed and settled.');
+            }
             header("Location: " . BASE_URL . "/modules/employees/clearance.php?id={$empId}");
             exit;
         }
@@ -213,7 +225,7 @@ require_once __DIR__ . '/../../includes/header.php';
         &larr; ወደ ሰራተኛው መረጃ ተመለስ (Back)
     </a>
     <div style="display:flex;gap:10px;align-items:center">
-        <?php if ($unpaidSalaryOwed > 0.01): ?>
+        <?php if ($unpaidSalaryOwed > 0.01 && has_role(['super_admin', 'general_manager', 'finance_officer'])): ?>
             <!-- Quick Settlement Disburse Dialog -->
             <details class="no-print">
                 <summary class="btn success" style="padding:8px 16px;font-size:13px;font-weight:700;cursor:pointer;background:#2e7d32;border-color:#2e7d32;color:#fff">

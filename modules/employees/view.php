@@ -1,7 +1,7 @@
 <?php
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
-require_role(['general_manager', 'hr_officer']);
+require_role(['super_admin', 'general_manager', 'hr_officer']);
 
 $id = (int) ($_GET['id'] ?? 0);
 
@@ -27,6 +27,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash(t('ss.login_updated', 'Self-service login account updated.'));
         } elseif (isset($_POST['change_status'])) {
             $newStatus = $_POST['new_status'] ?? 'active';
+            if (!in_array($newStatus, ['active', 'on_leave', 'inactive', 'terminated'], true)) {
+                throw new InvalidArgumentException('Invalid employment status.');
+            }
             $reason = trim($_POST['status_reason'] ?? '');
             if (empty($reason)) {
                 throw new InvalidArgumentException('A reason is mandatory for employment status changes.');
@@ -38,10 +41,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Update employee status
             db()->prepare("UPDATE employees SET status = ? WHERE id = ?")->execute([$newStatus, $id]);
 
-            // If employee has a linked user account, keep is_active in sync
+            // Keep linked user login in sync: active/on_leave keep access; inactive/terminated disable login & revoke API token
             if ($emp['user_id']) {
-                $userActive = ($newStatus === 'active') ? 1 : 0;
-                db()->prepare("UPDATE users SET is_active = ? WHERE id = ?")->execute([$userActive, (int)$emp['user_id']]);
+                if (in_array($newStatus, ['inactive', 'terminated'], true)) {
+                    db()->prepare("UPDATE users SET is_active = 0, api_token = NULL, api_token_expires_at = NULL WHERE id = ?")
+                        ->execute([(int)$emp['user_id']]);
+                } else {
+                    db()->prepare("UPDATE users SET is_active = 1 WHERE id = ?")
+                        ->execute([(int)$emp['user_id']]);
+                }
             }
 
             // Record status change log
@@ -55,6 +63,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         header("Location: " . BASE_URL . "/modules/employees/view.php?id={$id}");
         exit;
     } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
         flash('Error: ' . $e->getMessage(), 'error');
     }
 }
@@ -66,11 +75,15 @@ if ($emp['user_id']) {
     $linkedUser = db()->query("SELECT id, name, email, is_active FROM users WHERE id = " . (int) $emp['user_id'])->fetch();
 }
 
-$availableUsers = db()->query(
+$availableUsersStmt = db()->prepare(
     "SELECT u.id, u.name, u.email FROM users u
-     WHERE NOT EXISTS (SELECT 1 FROM employees e2 WHERE e2.user_id = u.id AND e2.id != {$id})
+     JOIN roles r ON r.id = u.role_id
+     WHERE r.name != 'super_admin'
+       AND NOT EXISTS (SELECT 1 FROM employees e2 WHERE e2.user_id = u.id AND e2.id != ?)
      ORDER BY u.name"
-)->fetchAll();
+);
+$availableUsersStmt->execute([$id]);
+$availableUsers = $availableUsersStmt->fetchAll();
 
 $attendance = db()->prepare("SELECT * FROM attendance WHERE employee_id = ? ORDER BY attendance_date DESC LIMIT 14");
 $attendance->execute([$id]);

@@ -33,6 +33,13 @@ if ($empId <= 0 || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || !in_array($sta
 
 try {
     if ($status === '') {
+        $leaveChk = db()->prepare("SELECT id FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND ? BETWEEN start_date AND end_date LIMIT 1");
+        $leaveChk->execute([$empId, $date]);
+        if ($leaveChk->fetch()) {
+            http_response_code(409);
+            echo json_encode(['ok' => false, 'error' => 'approved_leave', 'message' => current_locale() === 'am' ? 'በጸደቀ ፈቃድ ቀን ላይ ያለን መዝገብ ማጥፋት አይቻልም።' : 'Cannot clear attendance on an approved leave date.']);
+            exit;
+        }
         db()->prepare("DELETE FROM attendance WHERE employee_id = ? AND attendance_date = ?")
             ->execute([$empId, $date]);
         log_activity('employee', 'delete', 'attendance', $empId, "Attendance cleared for {$date}");
@@ -40,6 +47,9 @@ try {
         attendance_mark($empId, $date, $status);
     }
     echo json_encode(['ok' => true, 'status' => $status]);
+} catch (RuntimeException $e) {
+    http_response_code(409);
+    echo json_encode(['ok' => false, 'error' => 'conflict', 'message' => $e->getMessage()]);
 } catch (Throwable $e) {
     http_response_code(500);
     echo json_encode(['ok' => false, 'error' => 'server_error']);

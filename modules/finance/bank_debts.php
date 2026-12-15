@@ -35,35 +35,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $payNotes   = trim($_POST['payment_notes'] ?? '');
             $payDate    = trim($_POST['paid_date'] ?? date('Y-m-d'));
 
-            $dStmt = db()->prepare("SELECT * FROM fin_bank_debts WHERE id = ?");
+            db()->beginTransaction();
+
+            $dStmt = db()->prepare("SELECT * FROM fin_bank_debts WHERE id = ? FOR UPDATE");
             $dStmt->execute([$debtId]);
             $debt = $dStmt->fetch();
 
-            if (!$debt) {
-                throw new RuntimeException('የባንክ ዕዳው መረጃ አልተገኘም።');
+            if (!$debt || $debt['status'] !== 'active') {
+                throw new RuntimeException(current_locale() === 'am' ? 'ይህ የባንክ ዕዳ አልተገኘም ወይም ቀድሞ ተከፍሏል።' : 'Bank debt not found or already paid.');
             }
 
-            db()->beginTransaction();
+            $settleAmount = (float)($debt['remaining_amount'] > 0 ? $debt['remaining_amount'] : $debt['principal_amount']);
+            $payMethod = 'bank';
+            if ($bankAccId) {
+                $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
+                $bStmt->execute([$bankAccId]);
+                $bType = $bStmt->fetchColumn();
+                $payMethod = ($bType === 'cash') ? 'cash' : (($bType === 'mobile') ? 'telebirr' : 'bank');
+            }
 
             // Mark debt as fully paid, set paid_at and paid_by (Never deleted, archived to history)
             $update = db()->prepare("
                 UPDATE fin_bank_debts 
                 SET status = 'paid', remaining_amount = 0.00, bank_account_id = ?, paid_at = NOW(), paid_by = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'active'
             ");
             $update->execute([$bankAccId, $currentUser['id'], $debtId]);
+            if ($update->rowCount() !== 1) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ይህ የባንክ ዕዳ ቀድሞ ተከፍሏል።' : 'Bank debt was already settled.');
+            }
 
             // Record into bank debt payments log
             $pLog = db()->prepare("
                 INSERT INTO fin_bank_debt_payments (debt_id, amount, payment_date, bank_account_id, reference_no, notes, created_by, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
             ");
-            $pLog->execute([$debtId, (float)$debt['principal_amount'], $payDate, $bankAccId, $debt['debt_number'], $payNotes ?: 'ሙሉ ክፍያ ተፈጽሟል', $currentUser['id']]);
+            $pLog->execute([$debtId, $settleAmount, $payDate, $bankAccId, $debt['debt_number'], $payNotes ?: 'ሙሉ ክፍያ ተፈጽሟል', $currentUser['id']]);
 
             // Record financial outflow transaction
             finance_record_transaction(
                 'outflow',
-                (float)$debt['principal_amount'],
+                $settleAmount,
                 'general_overhead',
                 'የባንክ ዕዳ / ብድር ክፍያ (Bank Loan Settlement)',
                 $payDate,
@@ -71,7 +83,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'fin_bank_debts',
                 $debtId,
                 null,
-                'bank_transfer',
+                $payMethod,
                 $bankAccId
             );
 

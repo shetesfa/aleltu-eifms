@@ -892,12 +892,20 @@ function employee_register(array $data): int
 // in schema.sql enforces this — re-marking the same day updates it instead).
 function attendance_mark(int $employeeId, string $date, string $status): void
 {
+    if ($status !== 'on_leave') {
+        $leaveChk = db()->prepare("SELECT id FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND ? BETWEEN start_date AND end_date LIMIT 1");
+        $leaveChk->execute([$employeeId, $date]);
+        if ($leaveChk->fetch()) {
+            throw new RuntimeException(current_locale() === 'am' ? 'ሰራተኛው በዚህ ቀን የጸደቀ ፈቃድ ላይ ስለሆነ መገኘቱን መቀየር አይቻልም።' : 'Cannot overwrite attendance on an approved leave date.');
+        }
+    }
     $stmt = db()->prepare(
-        "INSERT INTO attendance (employee_id, attendance_date, check_in_at, status)
-         VALUES (?, ?, NOW(), ?)
-         ON DUPLICATE KEY UPDATE status = VALUES(status)"
+        "INSERT INTO attendance (employee_id, attendance_date, check_in_at, status, recorded_by)
+         VALUES (?, ?, NOW(), ?, ?)
+         ON DUPLICATE KEY UPDATE status = VALUES(status), recorded_by = VALUES(recorded_by)"
     );
-    $stmt->execute([$employeeId, $date, $status]);
+    $uid = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+    $stmt->execute([$employeeId, $date, $status, $uid]);
     log_activity('employee', 'create', 'attendance', $employeeId, "Attendance marked {$status} for {$date}");
 }
 
@@ -3931,6 +3939,11 @@ function role_id_by_name(string $roleName): ?int
 function employee_link_user(int $employeeId, ?int $userId): void
 {
     if ($userId) {
+        $roleStmt = db()->prepare("SELECT r.name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ?");
+        $roleStmt->execute([$userId]);
+        if ($roleStmt->fetchColumn() === 'super_admin') {
+            throw new RuntimeException('Super Admin accounts cannot be linked to an employee record.');
+        }
         $alreadyLinked = db()->prepare("SELECT id, full_name FROM employees WHERE user_id = ? AND id != ?");
         $alreadyLinked->execute([$userId, $employeeId]);
         $conflict = $alreadyLinked->fetch();
@@ -4070,40 +4083,9 @@ function employee_save_photo_file(int $employeeId, array $file): string
 // Payroll Payment Recording with automatic bank account balance sync and department unit tagging
 function payroll_record_payment(int $payslipId, float $amount, string $paymentMethod, ?string $notes, int $recordedBy, ?int $bankAccountId = null): void
 {
-    $payslip = db()->query("
-        SELECT p.*, e.full_name, e.employee_number, e.department_id 
-        FROM fin_payslips p
-        JOIN employees e ON e.id = p.employee_id
-        WHERE p.id = " . (int)$payslipId
-    )->fetch();
-    if (!$payslip) {
-        throw new RuntimeException("Payslip not found.");
+    if ($amount <= 0) {
+        throw new InvalidArgumentException('Payment amount must be greater than zero.');
     }
-
-    $methodTag = 'cash';
-    if ($bankAccountId > 0) {
-        $acc = db()->query("SELECT account_type FROM fin_bank_accounts WHERE id = {$bankAccountId}")->fetch();
-        if ($acc) {
-            $methodTag = match($acc['account_type']) { 'bank' => 'bank', 'mobile' => 'telebirr', default => 'cash' };
-        }
-    } else {
-        $methodTag = match(strtolower($paymentMethod)) {
-            'bank transfer', 'bank', 'oromia bank', 'cbe' => 'bank',
-            'telebirr' => 'telebirr',
-            default => 'cash'
-        };
-        $accId = db()->query("SELECT id FROM fin_bank_accounts WHERE account_type = '{$methodTag}' ORDER BY id ASC LIMIT 1")->fetchColumn();
-        if ($accId) $bankAccountId = (int)$accId;
-    }
-
-    $empName = "{$payslip['full_name']} ({$payslip['employee_number']})";
-    $unitTag = match((int)($payslip['department_id'] ?? 0)) {
-        1 => 'dairy',
-        2 => 'poultry',
-        3 => 'fish',
-        4 => 'feed_production',
-        default => 'general_overhead'
-    };
 
     $ownsTx = false;
     if (!db()->inTransaction()) {
@@ -4111,6 +4093,59 @@ function payroll_record_payment(int $payslipId, float $amount, string $paymentMe
         $ownsTx = true;
     }
     try {
+        $pStmt = db()->prepare("
+            SELECT p.*, r.status AS run_status, e.full_name, e.employee_number, e.department_id 
+            FROM fin_payslips p
+            JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
+            JOIN employees e ON e.id = p.employee_id
+            WHERE p.id = ? FOR UPDATE
+        ");
+        $pStmt->execute([$payslipId]);
+        $payslip = $pStmt->fetch();
+        if (!$payslip) {
+            throw new RuntimeException("Payslip not found.");
+        }
+        if (($payslip['run_status'] ?? '') !== 'finalized') {
+            throw new RuntimeException('Cannot record salary payment for an unfinalized draft payroll run.');
+        }
+
+        $remainingBefore = max(0.0, round((float)$payslip['net_pay'] - (float)$payslip['total_paid'], 2));
+        if ($remainingBefore <= 0.01) {
+            throw new RuntimeException('This payslip is already fully paid.');
+        }
+        if ($amount > ($remainingBefore + 0.01)) {
+            throw new InvalidArgumentException("Payment amount ({$amount} ETB) exceeds remaining salary balance ({$remainingBefore} ETB).");
+        }
+
+        $methodTag = 'cash';
+        if ($bankAccountId > 0) {
+            $accStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
+            $accStmt->execute([(int)$bankAccountId]);
+            $acc = $accStmt->fetch();
+            if ($acc) {
+                $methodTag = match($acc['account_type']) { 'bank' => 'bank', 'mobile' => 'telebirr', default => 'cash' };
+            }
+        } else {
+            $methodTag = match(strtolower($paymentMethod)) {
+                'bank transfer', 'bank', 'oromia bank', 'cbe' => 'bank',
+                'telebirr' => 'telebirr',
+                default => 'cash'
+            };
+            $accIdStmt = db()->prepare("SELECT id FROM fin_bank_accounts WHERE account_type = ? ORDER BY id ASC LIMIT 1");
+            $accIdStmt->execute([$methodTag]);
+            $accId = $accIdStmt->fetchColumn();
+            if ($accId) $bankAccountId = (int)$accId;
+        }
+
+        $empName = "{$payslip['full_name']} ({$payslip['employee_number']})";
+        $unitTag = match((int)($payslip['department_id'] ?? 0)) {
+            1 => 'dairy',
+            2 => 'poultry',
+            3 => 'fish',
+            4 => 'feed_production',
+            default => 'general_overhead'
+        };
+
         $stmt = db()->prepare("INSERT INTO fin_payroll_payments (payslip_id, amount_paid, payment_date, payment_method, notes, recorded_by) VALUES (?, ?, CURDATE(), ?, ?, ?)");
         $stmt->execute([$payslipId, $amount, $paymentMethod, $notes ?: null, $recordedBy]);
 
