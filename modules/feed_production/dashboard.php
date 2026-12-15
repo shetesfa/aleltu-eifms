@@ -13,7 +13,7 @@ $curEthMonth = eth_month_range();
 $totalPlots = (int) db()->query("SELECT COUNT(*) FROM feed_plots")->fetchColumn();
 $totalHectares = (float) db()->query("SELECT COALESCE(SUM(area_hectares), 0) FROM feed_plots")->fetchColumn();
 $growingPlots = (int) db()->query("SELECT COUNT(DISTINCT plot_id) FROM feed_planting_records WHERE status = 'growing'")->fetchColumn();
-$recentDistributions = (int) db()->query("SELECT COUNT(*) FROM feed_distribution_requests WHERE created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)")->fetchColumn();
+$recentDistributions = (int) db()->query("SELECT COUNT(*) FROM wh_store_receiving WHERE source_type = 'feed_production' AND sent_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)")->fetchColumn();
 
 // Fetch active plots
 $plots = db()->query(

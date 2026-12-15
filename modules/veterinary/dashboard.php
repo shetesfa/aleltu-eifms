@@ -6,6 +6,7 @@ require_role(['super_admin', 'general_manager', 'veterinary_officer', 'dairy_man
 // Handle quick check-in / administration from Dashboard
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['administer_vaccine'])) {
     csrf_verify();
+    require_role(['super_admin', 'general_manager', 'veterinary_officer']);
     try {
         $vacId = (int)$_POST['vaccine_id'];
         $batchNo = trim($_POST['batch_number'] ?? '');
@@ -17,9 +18,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['administer_vaccine'])
             "UPDATE vet_vaccination_records 
              SET status = 'administered', administered_date = CURDATE(), 
                  batch_number = ?, dosage = ?, notes = ?, photo_path = COALESCE(?, photo_path), vet_id = ?
-             WHERE id = ?"
+             WHERE id = ? AND status = 'scheduled'"
         );
         $stmt->execute([$batchNo ?: null, $dosage ?: null, $notes ?: null, $photoPath, current_user()['id'], $vacId]);
+        if ($stmt->rowCount() !== 1) {
+            throw new RuntimeException(current_locale() === 'am' ? 'ይህ ክትባት ቀድሞ ተሰጥቷል ወይም አልተገኘም።' : 'Vaccination record not found or already administered.');
+        }
         flash(current_locale() === 'am' ? '✓ ክትባቱ በተሳካ ሁኔታ ተሰጥቶ ተመዝግቧል!' : 'Vaccination successfully administered and recorded!');
         header('Location: ' . BASE_URL . '/modules/veterinary/dashboard.php');
         exit;

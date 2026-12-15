@@ -25,6 +25,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($totalAmount <= 0) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የኮንትራቱ ጠቅላላ ዋጋ ከ 0 በላይ መሆን አለበት።' : 'Total contract amount must be greater than zero.');
             }
+            $empChk = db()->prepare("SELECT status FROM employees WHERE id = ?");
+            $empChk->execute([$empId]);
+            $empSt = $empChk->fetchColumn();
+            if (!$empSt || in_array($empSt, ['terminated', 'inactive'], true)) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ለተሰናበተ ወይም ንቁ ላልሆነ ሰራተኛ ኮንትራት መመዝገብ አይቻልም።' : 'Cannot register a contract for an inactive or terminated employee.');
+            }
 
             $stmt = db()->prepare("
                 INSERT INTO fin_employee_contracts (employee_id, contract_title, total_amount, start_date, end_date, description, status, created_by, created_at)
@@ -47,19 +53,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የኮንትራት መለያ እና የክፍያ መጠን ያስገቡ።' : 'Valid contract and positive amount required.');
             }
 
-            // Fetch contract and current total paid
+            if ($bankId) {
+                $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
+                $bStmt->execute([$bankId]);
+                $bType = $bStmt->fetchColumn();
+                $payMethod = ($bType === 'cash') ? 'cash' : (($bType === 'mobile') ? 'telebirr' : 'bank');
+            } elseif (!in_array($payMethod, ['bank', 'cash', 'telebirr', 'check'], true)) {
+                $payMethod = 'cash';
+            }
+
+            db()->beginTransaction();
+
+            // Lock contract row to prevent concurrent overpayment
             $cStmt = db()->prepare("
                 SELECT c.*, e.full_name AS employee_name,
                        COALESCE((SELECT SUM(amount) FROM fin_contract_payments WHERE contract_id = c.id), 0) AS already_paid
                 FROM fin_employee_contracts c
                 JOIN employees e ON e.id = c.employee_id
-                WHERE c.id = ?
+                WHERE c.id = ? FOR UPDATE
             ");
             $cStmt->execute([$contractId]);
             $contract = $cStmt->fetch();
 
-            if (!$contract) {
-                throw new RuntimeException('የኮንትራት መረጃው አልተገኘም።');
+            if (!$contract || $contract['status'] !== 'active') {
+                throw new RuntimeException(current_locale() === 'am' ? 'ንቁ የኮንትራት መረጃ አልተገኘም።' : 'Active contract not found.');
             }
 
             $remaining = (float)$contract['total_amount'] - (float)$contract['already_paid'];
@@ -68,8 +85,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ? "የክፍያው መጠን ({$payAmount} ETB) ከቀሪው የኮንትራት ሂሳብ ({$remaining} ETB) ሊበልጥ አይችልም።" 
                     : "Payment amount exceeds remaining contract balance.");
             }
-
-            db()->beginTransaction();
 
             // Insert into contract payments
             $pStmt = db()->prepare("

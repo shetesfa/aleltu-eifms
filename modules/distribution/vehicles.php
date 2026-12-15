@@ -44,8 +44,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (isset($_POST['delete_shop'])) {
             require_role(['super_admin', 'general_manager']);
             $shopId = (int)$_POST['shop_id'];
-            db()->prepare("DELETE FROM dist_shops WHERE id = ?")->execute([$shopId]);
-            flash(current_locale() === 'am' ? '✓ ሱቁ ተሰርዟል' : 'Shop removed.');
+            $refStmt = db()->prepare("SELECT COUNT(*) FROM dist_dispatches WHERE shop_id = ?");
+            $refStmt->execute([$shopId]);
+            if ((int)$refStmt->fetchColumn() > 0) {
+                throw new RuntimeException(current_locale() === 'am' ? 'የስርጭት ታሪክ ያለውን ሱቅ መሰረዝ አይቻልም።' : 'Cannot delete a shop that has existing dispatch records.');
+            }
+            $delStmt = db()->prepare("DELETE FROM dist_shops WHERE id = ?");
+            $delStmt->execute([$shopId]);
+            if ($delStmt->rowCount() > 0) {
+                log_activity('distribution', 'delete', 'dist_shops', $shopId, "Deleted shop #{$shopId}");
+                flash(current_locale() === 'am' ? '✓ ሱቁ ተሰርዟል' : 'Shop removed.');
+            }
         }
         header('Location: ' . BASE_URL . '/modules/distribution/vehicles.php');
         exit;

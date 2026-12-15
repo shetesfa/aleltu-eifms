@@ -22,6 +22,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $userId   = (int) current_user()['id'];
 
             if ($flockId <= 0) throw new RuntimeException('Please select a flock.');
+            if ($date > date('Y-m-d')) {
+                throw new InvalidArgumentException(current_locale() === 'am' ? 'የወደፊት ቀን ዕንቁላል መመዝገብ አይቻልም።' : 'Cannot record eggs for future dates.');
+            }
             if ($whole + $cracked + $broken === 0) throw new RuntimeException('At least one egg count must be greater than zero.');
 
             // Check for duplicate entry for this flock/date/round
@@ -61,6 +64,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
 
         } elseif (isset($_POST['transfer_to_store'])) {
+            require_role(['super_admin', 'general_manager', 'poultry_manager']);
             // BR-P02 (Option B): Daily aggregated transfer to warehouse (matching Dairy flow)
             $transferDate = trim($_POST['transfer_date'] ?? $selectedDate);
             $warehouseId  = (int)($_POST['warehouse_id'] ?? 1);

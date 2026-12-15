@@ -12,9 +12,9 @@ require_role(['super_admin', 'general_manager', 'feed_production_manager', 'fiel
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
+    require_role(['super_admin', 'general_manager', 'feed_production_manager']);
     try {
         if (isset($_POST['send_to_store'])) {
-            // Create a pending Store receiving record (not direct stock increase)
             $cropId      = (int)  $_POST['crop_id'];
             $sentQty     = (float)$_POST['sent_quantity_kg'];
             $notes       = trim($_POST['notes'] ?? '');
@@ -23,43 +23,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('Sent quantity must be greater than zero.');
             }
 
-            $harvest = db()->query("SELECT sent_to_store FROM feed_harvest_records WHERE id = {$cropId}")->fetch();
-            if (!$harvest) {
-                throw new RuntimeException('Harvest record not found.');
+            db()->beginTransaction();
+            try {
+                $claim = db()->prepare("UPDATE feed_harvest_records SET sent_to_store = 1 WHERE id = ? AND sent_to_store = 0");
+                $claim->execute([$cropId]);
+                if ($claim->rowCount() !== 1) {
+                    throw new RuntimeException(current_locale() === 'am' ? 'ይህ የመኖ ምርት አልተገኘም ወይም ቀድሞ ወደ መጋዘን ተልኳል።' : 'Harvest record not found or already sent to Store.');
+                }
+
+                $cropStmt = db()->prepare(
+                    "SELECT h.id, h.yield_kg, r.crop_type AS crop_name, p.name AS plot_name
+                     FROM feed_harvest_records h
+                     JOIN feed_planting_records r ON r.id = h.planting_record_id
+                     JOIN feed_plots p ON p.id = r.plot_id
+                     WHERE h.id = ?"
+                );
+                $cropStmt->execute([$cropId]);
+                $crop = $cropStmt->fetch();
+                if (!$crop) {
+                    throw new RuntimeException('Harvest record not found.');
+                }
+                $cropName = $crop['crop_name'];
+                $plotName = $crop['plot_name'];
+
+                $stockItemId = feed_resolve_stock_item_for_crop($cropName);
+                $warehouseId = resolve_warehouse_for_item($stockItemId);
+                $sourceRef = "HARVEST-{$cropId} ({$cropName} from {$plotName})" . ($notes !== '' ? " - {$notes}" : '');
+
+                $dispatchCode = store_send_to_warehouse(
+                    'feed_production', $sourceRef, $warehouseId, $stockItemId, $sentQty, current_user()['id']
+                );
+                db()->commit();
+            } catch (Throwable $txErr) {
+                if (db()->inTransaction()) db()->rollBack();
+                throw $txErr;
             }
-            if ((int) $harvest['sent_to_store'] === 1) {
-                throw new RuntimeException('This harvest has already been sent to Store.');
-            }
-
-            // Get harvest info for reference
-            $crop = db()->query(
-                "SELECT h.id, h.yield_kg, r.crop_type AS crop_name, p.name AS plot_name
-                 FROM feed_harvest_records h
-                 JOIN feed_planting_records r ON r.id = h.planting_record_id
-                 JOIN feed_plots p ON p.id = r.plot_id
-                 WHERE h.id = {$cropId}"
-            )->fetch();
-            if (!$crop) {
-                throw new RuntimeException('Harvest record not found.');
-            }
-            $cropName = $crop['crop_name'];
-            $plotName = $crop['plot_name'];
-
-            // §27: the stock item is determined automatically from the
-            // crop's own type (e.g. "Maize") instead of asking the user to
-            // pick one from a dropdown of internal catalog concepts.
-            $stockItemId = feed_resolve_stock_item_for_crop($cropName);
-
-            // Warehouse is resolved automatically — single-store setup,
-            // no manual warehouse picker needed.
-            $warehouseId = resolve_warehouse_for_item($stockItemId);
-
-            $sourceRef = "HARVEST-{$cropId} ({$cropName} from {$plotName})";
-
-            $dispatchCode = store_send_to_warehouse(
-                'feed_production', $sourceRef, $warehouseId, $stockItemId, $sentQty, current_user()['id']
-            );
-            db()->prepare("UPDATE feed_harvest_records SET sent_to_store = 1 WHERE id = ?")->execute([$cropId]);
 
             log_activity('feed', 'send_to_store', 'feed_harvest_records', $cropId, "Sent {$sentQty}kg {$cropName} to Warehouse #{$warehouseId}");
 

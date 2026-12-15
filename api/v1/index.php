@@ -30,6 +30,7 @@ $path = rtrim($path, '/') ?: '/';
 // Route map
 $routes = [
     'POST /auth/login'      => __DIR__ . '/auth/login.php',
+    'POST /auth/2fa'        => __DIR__ . '/auth/2fa.php',
     'POST /auth/logout'     => __DIR__ . '/auth/logout.php',
     'GET /auth/me'          => __DIR__ . '/auth/me.php',
     'GET /dashboard'        => __DIR__ . '/dashboard/index.php',

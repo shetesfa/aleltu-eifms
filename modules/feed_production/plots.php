@@ -5,6 +5,7 @@ require_role(['super_admin', 'general_manager', 'feed_production_manager', 'fiel
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
+    require_role(['super_admin', 'general_manager', 'feed_production_manager']);
     try {
         feed_plot_register($_POST['name'], $_POST['area_hectares'] !== '' ? (float) $_POST['area_hectares'] : null);
         flash(current_locale() === 'am' ? '✓ አዲስ የመኖ ማሳ ተመዝግቧል።' : 'Plot registered.');

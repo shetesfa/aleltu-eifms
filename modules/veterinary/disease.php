@@ -5,6 +5,7 @@ require_role(['super_admin', 'general_manager', 'veterinary_officer', 'dairy_man
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
+    require_role(['super_admin', 'general_manager', 'veterinary_officer']);
     try {
         if (isset($_POST['clear_id'])) {
             vet_clear_quarantine((int) $_POST['clear_id']);

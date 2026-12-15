@@ -42,7 +42,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             dispatch_record_payment($dispatchId, $amount, $method, $refNo, $fullNotes, $currentUser['id'], $bankAccountId);
             flash(current_locale() === 'am' ? '✓ ክፍያው በተሳካ ሁኔታ ተመዝግቧል! ወደ ባንኩ ሂሳብ ገቢ ሆኗል።' : 'Payment recorded successfully.');
         }
-        header("Location: " . $_SERVER['REQUEST_URI']);
+        $qs = http_build_query(array_filter([
+            'shop_id' => $selectedShopId ?: null,
+            'item_id' => $selectedItemFilter ?: null,
+            'payment_status' => $selectedStatusFilter !== 'all' ? $selectedStatusFilter : null,
+            'eth_month' => $selectedMonthFilter ?: null,
+            'eth_year' => $selectedYearFilter ?: null,
+            'tab' => ($_GET['tab'] ?? '') === 'direct_buyers' ? 'direct_buyers' : null,
+        ]));
+        header("Location: " . BASE_URL . '/modules/finance/sales_payments.php' . ($qs ? '?' . $qs : ''));
         exit;
     } catch (Throwable $e) {
         flash(current_locale() === 'am' ? 'ስህተት፦ ' . $e->getMessage() : 'Error: ' . $e->getMessage(), 'error');
@@ -66,6 +74,8 @@ $shopsQuery = "
            COALESCE(SUM(d.total_price - d.amount_paid), 0) AS outstanding_balance
     FROM dist_shops s
     LEFT JOIN dist_dispatches d ON d.shop_id = s.id
+        AND d.status NOT IN ('cancelled', 'failed')
+        AND COALESCE(d.sale_channel, '') != 'internal_use'
     GROUP BY s.id
     ORDER BY outstanding_balance DESC, s.shop_name ASC
 ";

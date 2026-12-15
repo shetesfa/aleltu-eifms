@@ -21,9 +21,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'እባክዎ ትክክለኛ ሰራተኛ እና የገንዘብ መጠን ያስገቡ።' : 'Please select employee and valid amount.');
             }
 
-            // Fetch employee name
-            $emp = db()->query("SELECT full_name, employee_number FROM employees WHERE id = {$empId}")->fetch();
+            // Fetch employee and verify active/on_leave status
+            $empStmt = db()->prepare("SELECT full_name, employee_number, status FROM employees WHERE id = ?");
+            $empStmt->execute([$empId]);
+            $emp = $empStmt->fetch();
             if (!$emp) throw new RuntimeException('Employee not found.');
+            if (in_array($emp['status'], ['terminated', 'inactive'], true)) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ለተሰናበተ ወይም ንቁ ላልሆነ ሰራተኛ ብድር መስጠት አይቻልም።' : 'Cannot issue a loan to an inactive or terminated employee.');
+            }
+
+            $payMethod = 'cash';
+            if ($bankAccId) {
+                $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
+                $bStmt->execute([$bankAccId]);
+                $bType = $bStmt->fetchColumn();
+                $payMethod = ($bType === 'cash') ? 'cash' : (($bType === 'mobile') ? 'telebirr' : 'bank');
+            }
 
             db()->beginTransaction();
 
@@ -48,7 +61,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'fin_staff_loans',
                 $loanId,
                 null,
-                $bankAccId ? 'bank_transfer' : 'cash',
+                $payMethod,
                 $bankAccId
             );
 
@@ -73,18 +86,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የብድር መለያ እና የመመለሻ መጠን ያስገቡ።' : 'Valid loan and positive amount required.');
             }
 
-            $lStmt = db()->prepare("SELECT l.*, e.full_name FROM fin_staff_loans l JOIN employees e ON e.id = l.employee_id WHERE l.id = ?");
+            db()->beginTransaction();
+
+            $lStmt = db()->prepare("SELECT l.*, e.full_name FROM fin_staff_loans l JOIN employees e ON e.id = l.employee_id WHERE l.id = ? FOR UPDATE");
             $lStmt->execute([$loanId]);
             $loan = $lStmt->fetch();
 
-            if (!$loan) throw new RuntimeException('Loan record not found.');
+            if (!$loan || $loan['status'] !== 'active') {
+                throw new RuntimeException(current_locale() === 'am' ? 'ንቁ የብድር መዝገብ አልተገኘም።' : 'Active loan record not found.');
+            }
 
             $rem = (float)$loan['remaining_amount'];
             if ($repayAmt > ($rem + 0.01)) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? "የመመለሻው መጠን ({$repayAmt} ETB) ከቀሪው ዕዳ ({$rem} ETB) ሊበልጥ አይችልም።" : 'Amount exceeds remaining debt.');
             }
-
-            db()->beginTransaction();
 
             $pStmt = db()->prepare("
                 INSERT INTO fin_staff_loan_repayments (loan_id, employee_id, amount, payment_date, repayment_source, notes, created_by, created_at)

@@ -5,6 +5,7 @@ require_role(['super_admin', 'general_manager', 'veterinary_officer', 'dairy_man
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
+    require_role(['super_admin', 'general_manager', 'veterinary_officer']);
     try {
         $photoPath = save_uploaded_photo('clinical_photo', 'vet');
         $medItemId = !empty($_POST['medication_stock_item_id']) ? (int)$_POST['medication_stock_item_id'] : null;
@@ -47,9 +48,13 @@ $records = db()->query("
     SELECT r.*, vt.medication_stock_item_id, vt.medication_quantity, vt.treatment_cost,
            si.name AS medication_name, si.unit AS medication_unit
     FROM vet_health_records r
-    LEFT JOIN vet_treatments vt ON vt.subject_type = r.subject_type 
-                                AND vt.subject_id = r.subject_id 
-                                AND vt.record_date = r.record_date
+    LEFT JOIN vet_treatments vt ON vt.id = (
+        SELECT MAX(vt2.id) FROM vet_treatments vt2
+        WHERE vt2.subject_type = r.subject_type
+          AND vt2.subject_id = r.subject_id
+          AND vt2.record_date = r.record_date
+          AND COALESCE(vt2.condition_name, '') = COALESCE(r.condition_name, '')
+    )
     LEFT JOIN wh_stock_items si ON si.id = vt.medication_stock_item_id
     ORDER BY r.id DESC 
     LIMIT 40

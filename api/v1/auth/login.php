@@ -42,6 +42,10 @@ if (!password_verify($password, $user['password'])) {
     api_error('Invalid credentials', 401);
 }
 
+if (function_exists('employee_login_blocked') && employee_login_blocked((int)$user['id'])) {
+    api_error('Account is not permitted to sign in', 403);
+}
+
 // --- 2FA (mirrors the web login: includes/auth.php attempt_login()) ---
 if (!empty($user['two_factor_enabled'])) {
     // Client supplied a code in the same call: verify it now.
@@ -61,10 +65,16 @@ if (!empty($user['two_factor_enabled'])) {
         }
         $user = current_user();
     } else {
-        // Password is correct but 2FA is enabled: NO token is issued.
+        // Password is correct but 2FA is enabled: bind pending challenge to session + short-lived signed token.
+        if (session_status() === PHP_SESSION_NONE) session_start();
+        $_SESSION['pending_2fa_user_id'] = (int)$user['id'];
+        $exp = time() + 300;
+        $sig = hash_hmac('sha256', (int)$user['id'] . '|' . $exp, (defined('DB_PASS') ? DB_PASS : '') . '|' . $user['password']);
+        $pendingToken = (int)$user['id'] . '.' . $exp . '.' . $sig;
         api_json([
             'requires_2fa' => true,
             'pending_2fa_user_id' => (int)$user['id'],
+            'pending_2fa_token' => $pendingToken,
             'message' => 'Two-factor authentication required',
         ], 200);
     }
