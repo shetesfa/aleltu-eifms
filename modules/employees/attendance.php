@@ -2,6 +2,9 @@
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
 require_role(['general_manager', 'hr_officer', 'super_admin']);
+if (function_exists('employee_leave_status_sync')) {
+    employee_leave_status_sync();
+}
 
 $date = $_GET['date'] ?? date('Y-m-d');
 if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) $date = date('Y-m-d');
@@ -20,39 +23,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $empId   = (int)$_POST['employee_id'];
             $attDate = $_POST['attendance_date'];
             $status  = $_POST['status'];
+            if (in_array($status, ['on_leave', 'leave'], true)) {
+                throw new InvalidArgumentException(current_locale() === 'am'
+                    ? 'ፈቃድ በእጅ መመዝገብ አይቻልም፤ ከጸደቀ የፈቃድ ጥያቄ ብቻ ይመጣል።'
+                    : 'Leave cannot be marked manually; it comes only from an approved leave request.');
+            }
             attendance_mark($empId, $attDate, $status);
             flash(current_locale() === 'am' ? '✓ መገኘት ተመዝግቧል።' : 'Attendance updated.');
         } elseif (isset($_POST['mark_all_present'])) {
             $attDate = $_POST['attendance_date'];
             $activeEmps = db()->query("SELECT id FROM employees WHERE status IN ('active', 'on_leave')")->fetchAll();
             $marked = 0;
+            // Only fill UNMARKED rows: an existing absent/half_day/leave/
+            // present mark is never overwritten. Whole batch is one
+            // transaction so a failure cannot half-mark the roster.
+            db()->beginTransaction();
             foreach ($activeEmps as $ae) {
                 $empId = (int)$ae['id'];
-                // Check if already on leave for this date (attendance record or approved leave request)
                 $chk = db()->prepare("SELECT status FROM attendance WHERE employee_id = ? AND attendance_date = ?");
                 $chk->execute([$empId, $attDate]);
-                $currStatus = $chk->fetchColumn();
-                if ($currStatus === 'leave' || $currStatus === 'on_leave') {
-                    continue; // Do NOT overwrite leave!
+                if ($chk->fetchColumn() !== false) {
+                    continue; // already marked (any status) — leave it alone
                 }
                 $leaveChk = db()->prepare(
                     "SELECT COUNT(*) FROM leave_requests
                      WHERE employee_id = ? AND status = 'approved' AND ? BETWEEN start_date AND end_date"
                 );
                 $leaveChk->execute([$empId, $attDate]);
-                $hasLeave = (int)$leaveChk->fetchColumn();
-                if ($hasLeave > 0) {
-                    continue; // Do NOT overwrite leave!
+                if ((int)$leaveChk->fetchColumn() > 0) {
+                    continue; // approved leave — never overwrite
                 }
                 attendance_mark($empId, $attDate, 'present');
                 $marked++;
             }
-            log_activity('attendance', 'create', 'attendance', 0, "Marked {$marked} staff as PRESENT for {$attDate} (skipped on-leave)");
-            flash(current_locale() === 'am' ? "✓ {$marked} ሰራተኞች ዛሬ 'ተገኝተዋል' ተብለው ተመዝግበዋል (ፈቃድ ላይ ያሉ ሳይቀየሩ ታልፈዋል)!" : "Marked {$marked} staff as Present (skipped those on leave).");
+            db()->commit();
+            log_activity('attendance', 'create', 'attendance', 0, "Marked {$marked} unmarked staff as PRESENT for {$attDate} (existing marks and approved leave untouched)");
+            flash(current_locale() === 'am' ? "✓ {$marked} ያልተመዘገቡ ሰራተኞች 'ተገኝተዋል' ተብለው ተመዝግበዋል (ቀደም ሲል የተመዘገቡትና ፈቃድ ላይ ያሉት አልተቀየሩም)!" : "Marked {$marked} unmarked staff as Present (existing marks and approved leave untouched).");
         }
         header("Location: " . BASE_URL . "/modules/employees/attendance.php?date=" . urlencode($date) . "&view=" . urlencode($viewMode) . "&dept_id={$deptFilter}&cal_month={$calMonth}&cal_year={$calYear}");
         exit;
     } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
         flash('Error: ' . $e->getMessage(), 'error');
     }
 }
@@ -73,7 +84,9 @@ $sql = "SELECT e.id, e.employee_number, e.full_name, e.amharic_name, e.job_title
         FROM employees e
         LEFT JOIN departments d ON d.id = e.department_id
         LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date = ?
-        WHERE e.status != 'terminated'";
+        WHERE " . ($date === date('Y-m-d')
+            ? "e.status IN ('active', 'on_leave')"   // marking today: no terminated/inactive
+            : "e.status != 'terminated'");
 $params = [$date, $date];
 
 if ($deptFilter > 0) {
@@ -108,7 +121,34 @@ foreach ($employees as $emp) {
         default             => $unmarkedCount++
     };
 }
-$attRate = $totalStaff > 0 ? (($presentCount + ($halfDayCount * 0.5)) / $totalStaff) * 100 : 0;
+// KPI counts are for the whole eligible roster on this date — never
+// narrowed by the search/department filter applied to the table below.
+$kpiStatusWhere = $date === date('Y-m-d') ? "e.status IN ('active', 'on_leave')" : "e.status != 'terminated'";
+$kpiStmt = db()->prepare(
+    "SELECT
+        COUNT(*) AS total,
+        SUM(COALESCE(a.status, (SELECT 'on_leave' FROM leave_requests lr
+             WHERE lr.employee_id = e.id AND lr.status = 'approved' AND ? BETWEEN lr.start_date AND lr.end_date LIMIT 1)) = 'present') AS present_cnt,
+        SUM(COALESCE(a.status, (SELECT 'on_leave' FROM leave_requests lr
+             WHERE lr.employee_id = e.id AND lr.status = 'approved' AND ? BETWEEN lr.start_date AND lr.end_date LIMIT 1)) = 'absent') AS absent_cnt,
+        SUM(COALESCE(a.status, (SELECT 'on_leave' FROM leave_requests lr
+             WHERE lr.employee_id = e.id AND lr.status = 'approved' AND ? BETWEEN lr.start_date AND lr.end_date LIMIT 1)) = 'half_day') AS half_cnt,
+        SUM(COALESCE(a.status, (SELECT 'on_leave' FROM leave_requests lr
+             WHERE lr.employee_id = e.id AND lr.status = 'approved' AND ? BETWEEN lr.start_date AND lr.end_date LIMIT 1)) IN ('on_leave', 'leave')) AS leave_cnt
+     FROM employees e
+     LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date = ?
+     WHERE {$kpiStatusWhere}"
+);
+$kpiStmt->execute([$date, $date, $date, $date, $date]);
+$kpi = $kpiStmt->fetch() ?: [];
+$kpiTotal   = (int) ($kpi['total'] ?? 0);
+$kpiPresent = (int) ($kpi['present_cnt'] ?? 0);
+$kpiAbsent  = (int) ($kpi['absent_cnt'] ?? 0);
+$kpiHalf    = (int) ($kpi['half_cnt'] ?? 0);
+$kpiLeave   = (int) ($kpi['leave_cnt'] ?? 0);
+// Rate denominator excludes leave and unmarked: present+absent+half only.
+$kpiRateDenominator = $kpiPresent + $kpiAbsent + $kpiHalf;
+$attRate = $kpiRateDenominator > 0 ? (($kpiPresent + ($kpiHalf * 0.5)) / $kpiRateDenominator) * 100 : 0;
 
 // Calendar calculations
 $firstOfMonth = mktime(0, 0, 0, $calMonth, 1, $calYear);
@@ -179,15 +219,15 @@ if ($viewMode === 'matrix') {
 <div class="kpi-row" style="margin-bottom:20px">
     <div class="kpi" style="border-left:4px solid #2e7d32">
         <div class="label">🟢 <?= current_locale() === 'am' ? 'ዛሬ የተገኙ (Present)' : 'Present Today' ?></div>
-        <div class="value" style="color:#2e7d32"><?= $presentCount ?> <span style="font-size:13px;color:var(--text-muted)">/ <?= $totalStaff ?></span></div>
+        <div class="value" style="color:#2e7d32"><?= $kpiPresent ?> <span style="font-size:13px;color:var(--text-muted)">/ <?= $kpiTotal ?></span></div>
     </div>
     <div class="kpi" style="border-left:4px solid #b3261e">
         <div class="label">🔴 <?= current_locale() === 'am' ? 'ዛሬ የቀሩ (Absent)' : 'Absent Today' ?></div>
-        <div class="value" style="color:<?= $absentCount > 0 ? '#b3261e' : 'inherit' ?>"><?= $absentCount ?></div>
+        <div class="value" style="color:<?= $kpiAbsent > 0 ? '#b3261e' : 'inherit' ?>"><?= $kpiAbsent ?></div>
     </div>
     <div class="kpi" style="border-left:4px solid #e65100">
         <div class="label">🟡 <?= current_locale() === 'am' ? 'ግማሽ ቀን / ፈቃድ' : 'Half Day / Leave' ?></div>
-        <div class="value" style="color:#e65100"><?= $halfDayCount + $onLeaveCount ?></div>
+        <div class="value" style="color:#e65100"><?= $kpiHalf + $kpiLeave ?></div>
     </div>
     <div class="kpi" style="border:2px solid var(--primary)">
         <div class="label">📊 <?= current_locale() === 'am' ? 'የዕለቱ የመገኘት ምጣኔ' : 'Attendance Rate' ?></div>
@@ -353,10 +393,9 @@ if ($viewMode === 'matrix') {
                                     style="padding:4px 8px;font-size:12px;<?= $st==='half_day'?'background:#e65100;border-color:#e65100':'' ?>" title="Half Day">
                                 🟡 <?= current_locale()==='am'?'ግማሽ':'H' ?>
                             </button>
-                            <button class="btn <?= ($st==='on_leave'||$st==='leave')?'':'secondary' ?>" type="submit" name="status" value="on_leave" 
-                                    style="padding:4px 8px;font-size:12px;<?= ($st==='on_leave'||$st==='leave')?'background:#1565c0;border-color:#1565c0':'' ?>" title="On Leave">
-                                🏖️ <?= current_locale()==='am'?'ፈቃድ':'L' ?>
-                            </button>
+                            <?php if ($st === 'on_leave' || $st === 'leave'): ?>
+                            <span class="badge active" style="padding:4px 8px;font-size:12px" title="<?= current_locale()==='am'?'ከጸደቀ ፈቃድ':'From approved leave' ?>">🏖️ <?= current_locale()==='am'?'ፈቃድ':'L' ?></span>
+                            <?php endif; ?>
                         </form>
                     </td>
                 </tr>
@@ -450,7 +489,7 @@ if ($viewMode === 'matrix') {
     var table = document.querySelector('.att-matrix');
     if (!table) return;
     var csrfToken = document.querySelector('#attCsrfForm input[name="csrf_token"]').value;
-    var order = ['', 'present', 'absent', 'half_day', 'on_leave'];
+    var order = ['', 'present', 'absent', 'half_day']; // leave (L) comes only from approved leave, never cycled manually
     var marks = { '': '—', present: 'P', absent: 'A', half_day: 'H', on_leave: 'L' };
     var classes = { '': 'att-blank', present: 'att-p', absent: 'att-a', half_day: 'att-h', on_leave: 'att-l' };
 
@@ -483,6 +522,10 @@ if ($viewMode === 'matrix') {
         if (!cell || cell.classList.contains('att-busy')) return;
 
         var current = cell.dataset.status || '';
+        if (current === 'on_leave' || current === 'leave') {
+            toast('<?= current_locale()==='am'?'🏖️ ፈቃድ ከጸደቀ ጥያቄ ብቻ ይመጣል':'🏖️ Leave comes only from an approved request' ?>', true);
+            return;
+        }
         var next = order[(order.indexOf(current) + 1) % order.length];
         var prevMark = cell.textContent, prevClass = cell.className, prevStatus = current;
 

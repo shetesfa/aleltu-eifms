@@ -5,16 +5,23 @@ require_once __DIR__ . '/../../includes/ethiopian_calendar.php';
 // Deliberately does not require login, but only exposes non-sensitive
 // identity info (name, photo, department) — never phone, salary, address, etc.
 
-$code = trim($_GET['code'] ?? '');
+$code = trim($_GET['code'] ?? $_GET['token'] ?? '');
 $emp = null;
 if ($code !== '') {
-    $stmt = db()->prepare(
-        "SELECT e.id, e.full_name, e.amharic_name, e.job_title, e.employee_number, e.photo_path, e.status, e.hire_date, d.name AS dept_name
-         FROM employees e LEFT JOIN departments d ON d.id = e.department_id
-         WHERE e.employee_number = ? LIMIT 1"
-    );
-    $stmt->execute([$code]);
-    $emp = $stmt->fetch();
+    // Verify by the unguessable verify_token only — employee_number is
+    // enumerable and must never resolve here. Minimal fields only:
+    // name, department, status, photo.
+    try {
+        $stmt = db()->prepare(
+            "SELECT e.full_name, e.amharic_name, e.photo_path, e.status, d.name AS dept_name
+             FROM employees e LEFT JOIN departments d ON d.id = e.department_id
+             WHERE e.verify_token = ? LIMIT 1"
+        );
+        $stmt->execute([$code]);
+        $emp = $stmt->fetch() ?: null;
+    } catch (Throwable) {
+        $emp = null; // verify_token column not migrated yet: generic not-found
+    }
 }
 ?>
 <!DOCTYPE html>
@@ -203,26 +210,15 @@ if ($code !== '') {
                 <h2 class="emp-name-am"><?= h($emp['amharic_name']) ?></h2>
             <?php endif; ?>
             <div class="emp-name-en"><?= h($emp['full_name']) ?></div>
-            <div class="id-badge"><?= h($emp['employee_number']) ?></div>
 
             <div class="info-grid">
                 <div class="info-row">
                     <span class="info-lbl">የሥራ ክፍል (Dept):</span>
-                    <span class="info-val"><?= h($emp['dept_name'] ?: 'Operations') ?></span>
+                    <span class="info-val"><?= h($emp['dept_name'] ?: '—') ?></span>
                 </div>
-                <div class="info-row">
-                    <span class="info-lbl">የሥራ መደብ (Title):</span>
-                    <span class="info-val"><?= h($emp['job_title'] ?: 'Staff Member') ?></span>
-                </div>
-                <?php if (!empty($emp['hire_date'])): ?>
-                <div class="info-row">
-                    <span class="info-lbl">የቅጥር ቀን (Hire Date):</span>
-                    <span class="info-val"><?= eth_date($emp['hire_date']) ?></span>
-                </div>
-                <?php endif; ?>
             </div>
 
-            <?php if ($emp['status'] === 'active'): ?>
+            <?php if (in_array($emp['status'], ['active', 'on_leave'], true)): ?>
                 <div class="status-pill">
                     <span>✓</span> ሕጋዊ የድርጅቱ ሠራተኛ (Verified Active)
                 </div>
@@ -240,7 +236,7 @@ if ($code !== '') {
         <div class="body" style="padding-top:40px">
             <div style="font-size:48px;margin-bottom:12px">⚠️</div>
             <h3 style="color:#c62828;margin:0 0 8px">ምንም መረጃ አልተገኘም</h3>
-            <p style="color:#6b7280;font-size:14px;margin:0 0 20px">No matching employee record found for code: <strong><?= h($code) ?></strong></p>
+            <p style="color:#6b7280;font-size:14px;margin:0 0 20px">No matching employee record found.</p>
             <div class="footer-note">
                 Teklu Getachew Dairy Farm Verification Portal
             </div>

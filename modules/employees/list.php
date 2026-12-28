@@ -2,6 +2,9 @@
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
 require_role(['super_admin', 'general_manager', 'hr_officer']);
+if (function_exists('employee_leave_status_sync')) {
+    employee_leave_status_sync();
+}
 require_once __DIR__ . '/../../includes/header.php';
 
 $search = trim($_GET['search'] ?? '');
@@ -76,7 +79,8 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
                 <option value=""><?= current_locale() === 'am' ? 'ሁሉም ሁኔታዎች' : 'All Statuses' ?></option>
                 <option value="active" <?= $statusFilter === 'active' ? 'selected' : '' ?>><?= current_locale() === 'am' ? 'ንቁ ሰራተኛ' : 'Active' ?></option>
                 <option value="on_leave" <?= $statusFilter === 'on_leave' ? 'selected' : '' ?>><?= current_locale() === 'am' ? 'በፈቃድ ላይ' : 'On Leave' ?></option>
-                <option value="terminated" <?= $statusFilter === 'terminated' ? 'selected' : '' ?>><?= current_locale() === 'am' ? 'የተሰናበተ' : 'Terminated / Inactive' ?></option>
+                <option value="inactive" <?= $statusFilter === 'inactive' ? 'selected' : '' ?>><?= current_locale() === 'am' ? 'ጊዜያዊ ያልነቃ' : 'Inactive' ?></option>
+                <option value="terminated" <?= $statusFilter === 'terminated' ? 'selected' : '' ?>><?= current_locale() === 'am' ? 'የተሰናበተ' : 'Terminated' ?></option>
             </select>
         </div>
         <button class="btn" type="submit" style="padding:7px 16px">🔍 <?= h(t('common.search', 'Search')) ?></button>
@@ -111,7 +115,8 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
                 $stText = match($e['status']) {
                     'active' => (current_locale() === 'am' ? 'ንቁ' : 'Active'),
                     'on_leave' => (current_locale() === 'am' ? 'በፈቃድ ላይ' : 'On Leave'),
-                    default => (current_locale() === 'am' ? 'የተሰናበተ' : 'Inactive')
+                    'inactive' => (current_locale() === 'am' ? 'ጊዜያዊ ያልነቃ' : 'Inactive'),
+                    default => (current_locale() === 'am' ? 'የተሰናበተ' : 'Terminated')
                 };
             ?>
                 <tr>

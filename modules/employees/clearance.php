@@ -32,22 +32,27 @@ $payslips = db()->query("
     ORDER BY r.period_end DESC
 ")->fetchAll();
 
+// Totals count FINALIZED slips only — draft runs are previews whose
+// figures can still change and must never become a clearance debt.
+$finalizedPayslips = array_values(array_filter($payslips, fn($ps) => ($ps['run_status'] ?? '') === 'finalized'));
+
 $totalBaseSalaryPaid = 0;
 $totalAllowancesPaid = 0;
 $totalDeductionsPaid = 0;
 $totalNetSalaryEarned = 0;
 $totalDirectPaid     = 0;
+$unpaidSalaryOwed    = 0;
 
-foreach ($payslips as $ps) {
+foreach ($finalizedPayslips as $ps) {
     $totalBaseSalaryPaid += (float)$ps['base_salary'];
     $totalAllowancesPaid += (float)$ps['allowances'];
     $totalDeductionsPaid += (float)$ps['deductions'];
     $totalNetSalaryEarned += (float)$ps['net_pay'];
     $totalDirectPaid     += (float)$ps['total_paid'];
+    // Per-slip clamp: an overpaid slip must not hide another slip's debt.
+    $unpaidSalaryOwed    += max(0.0, round((float)$ps['net_pay'] - (float)$ps['total_paid'], 2));
 }
-
-// Outstanding salary owed by company to employee
-$unpaidSalaryOwed = max(0, $totalNetSalaryEarned - $totalDirectPaid);
+$unpaidSalaryOwed = round($unpaidSalaryOwed, 2);
 
 // Handle Settlement Payments directly from Clearance page
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -64,23 +69,112 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($acc) $accName = $acc['bank_name'];
             }
 
-            $paidCount = 0;
-            foreach ($payslips as $ps) {
-                if (($ps['run_status'] ?? '') !== 'finalized') {
-                    continue;
+            // Net settlement: outstanding staff-loan debt is offset against
+            // the salary owed first; only the rest leaves as cash. Draft
+            // slips are never paid. Everything in one transaction —
+            // payroll_record_payment() joins an open transaction.
+            db()->beginTransaction();
+            try {
+                $slipStmt = db()->prepare(
+                    "SELECT p.id, p.net_pay, p.total_paid
+                     FROM fin_payslips p
+                     JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
+                     WHERE p.employee_id = ? AND r.status = 'finalized'
+                     ORDER BY r.period_end ASC, p.id ASC
+                     FOR UPDATE"
+                );
+                $slipStmt->execute([$empId]);
+                $dueSlips = [];
+                $owed = 0.0;
+                foreach ($slipStmt->fetchAll() as $ps) {
+                    $rem = max(0.0, round((float)$ps['net_pay'] - (float)$ps['total_paid'], 2));
+                    if ($rem > 0.01) {
+                        $dueSlips[] = ['id' => (int)$ps['id'], 'rem' => $rem];
+                        $owed = round($owed + $rem, 2);
+                    }
                 }
-                $rem = max(0, round((float)$ps['net_pay'] - (float)$ps['total_paid'], 2));
-                if ($rem > 0.01) {
-                    payroll_record_payment((int)$ps['id'], $rem, $accName, "የስራ መልቀቂያ ሙሉ ቀሪ ደመወዝ ማወራረጃ", current_user()['id'], $bankAccId);
-                    $paidCount++;
+
+                $loanStmt = db()->prepare(
+                    "SELECT id, remaining_amount FROM fin_staff_loans
+                     WHERE employee_id = ? AND status = 'active' AND remaining_amount > 0
+                     ORDER BY issue_date ASC, id ASC
+                     FOR UPDATE"
+                );
+                $loanStmt->execute([$empId]);
+                $activeLoans = $loanStmt->fetchAll();
+                $debt = 0.0;
+                foreach ($activeLoans as $al) {
+                    $debt = round($debt + max(0.0, (float)$al['remaining_amount']), 2);
                 }
+
+                if ($owed <= 0.01) {
+                    db()->rollBack();
+                    flash(current_locale() === 'am' ? 'የጸደቀ (Finalized) ያልተከፈለ ቀሪ ደመወዝ አልተገኘም።' : 'No unpaid finalized payslips to settle.', 'error');
+                    header("Location: " . BASE_URL . "/modules/employees/clearance.php?id={$empId}");
+                    exit;
+                }
+
+                $offset = round(min($owed, $debt), 2);
+                $cash   = round($owed - $offset, 2);
+
+                // 1) Record the offset as loan repayment(s), oldest loan first.
+                $offsetLeft = $offset;
+                foreach ($activeLoans as $al) {
+                    if ($offsetLeft <= 0) break;
+                    $take = round(min($offsetLeft, max(0.0, (float)$al['remaining_amount'])), 2);
+                    if ($take <= 0) continue;
+                    db()->prepare(
+                        "INSERT INTO fin_staff_loan_repayments (loan_id, employee_id, amount, payment_date, repayment_source, notes, created_by, created_at)
+                         VALUES (?, ?, ?, CURDATE(), 'clearance_settlement', ?, ?, NOW())"
+                    )->execute([(int)$al['id'], $empId, $take, 'የስራ መልቀቂያ ክሊራንስ ማወራረጃ (ከደመወዝ ተቆርጧል)', current_user()['id']]);
+                    $newRem = round(max(0.0, (float)$al['remaining_amount'] - $take), 2);
+                    db()->prepare("UPDATE fin_staff_loans SET remaining_amount = ?, status = ? WHERE id = ?")
+                        ->execute([$newRem, $newRem <= 0.01 ? 'fully_paid' : 'active', (int)$al['id']]);
+                    $offsetLeft = round($offsetLeft - $take, 2);
+                }
+
+                // 2) Settle each slip: offset part marked paid as a loan
+                //    offset (no cash leaves), cash part via the normal
+                //    payroll payment (books the bank/cash outflow).
+                $offsetLeft = $offset;
+                foreach ($dueSlips as $ds) {
+                    $offsetPart = round(max(0.0, min($ds['rem'], $offsetLeft)), 2);
+                    $cashPart   = round($ds['rem'] - $offsetPart, 2);
+                    // payroll_record_payment() refuses a remaining balance
+                    // of 0.01 as "already fully paid" — fold cash dust
+                    // into the offset so the slip still settles fully.
+                    if ($cashPart <= 0.01) {
+                        $offsetPart = $ds['rem'];
+                        $cashPart   = 0.0;
+                    }
+                    if ($offsetPart > 0) {
+                        db()->prepare(
+                            "INSERT INTO fin_payroll_payments (payslip_id, amount_paid, payment_date, payment_method, notes, recorded_by)
+                             VALUES (?, ?, CURDATE(), 'loan_offset', ?, ?)"
+                        )->execute([$ds['id'], $offsetPart, 'የብድር ዕዳ ማወራረጃ (Loan offset at clearance)', current_user()['id']]);
+                        db()->prepare(
+                            "UPDATE fin_payslips
+                             SET total_paid = ROUND(total_paid + ?, 2),
+                                 remaining_balance = ?
+                             WHERE id = ?"
+                        )->execute([$offsetPart, round($ds['rem'] - $offsetPart, 2), $ds['id']]);
+                        $offsetLeft = round($offsetLeft - $offsetPart, 2);
+                    }
+                    if ($cashPart > 0.01) {
+                        payroll_record_payment($ds['id'], $cashPart, $accName, "የስራ መልቀቂያ ሙሉ ቀሪ ደመወዝ ማወራረጃ", current_user()['id'], $bankAccId);
+                    }
+                }
+
+                db()->commit();
+            } catch (Throwable $txErr) {
+                if (db()->inTransaction()) db()->rollBack();
+                throw $txErr;
             }
 
-            if ($paidCount === 0) {
-                flash(current_locale() === 'am' ? 'የጸደቀ (Finalized) ያልተከፈለ ቀሪ ደመወዝ አልተገኘም።' : 'No unpaid finalized payslips to settle.', 'error');
-            } else {
-                flash(current_locale() === 'am' ? '✓ ሁሉም ያልተከፈሉ ቀሪ ደመወዞች ሙሉ በሙሉ ተከፍለው ክሊራንሱ ተጠናቋል!' : 'All pending finalized salaries fully disbursed and settled.');
-            }
+            log_activity('finance', 'pay', 'employees', $empId, "Clearance settlement: owed {$owed} ETB = cash {$cash} + loan offset {$offset}");
+            flash(current_locale() === 'am'
+                ? "✓ ክሊራንሱ ተጠናቋል፦ ጠቅላላ ቀሪ ደመወዝ " . number_format($owed, 2) . " ETB — በጥሬ ገንዘብ/ባንክ " . number_format($cash, 2) . " ETB ተከፍሏል፣ የብድር ዕዳ ማወራረጃ " . number_format($offset, 2) . " ETB ተቆርጧል።"
+                : "Clearance settled: owed " . number_format($owed, 2) . " ETB = cash " . number_format($cash, 2) . " ETB paid + loan offset " . number_format($offset, 2) . " ETB.");
             header("Location: " . BASE_URL . "/modules/employees/clearance.php?id={$empId}");
             exit;
         }
@@ -100,13 +194,16 @@ $contracts = db()->query("
     ORDER BY c.id DESC
 ")->fetchAll();
 
-$totalContractAmount = 0;
-$totalContractPaid = 0;
+// Only live contracts can still owe money; completed/cancelled ones are
+// closed even if their paid total never reached the contract value.
+$unpaidContractOwed = 0;
 foreach ($contracts as $c) {
-    $totalContractAmount += (float)$c['total_amount'];
-    $totalContractPaid += (float)$c['total_paid'];
+    if (in_array($c['status'] ?? '', ['completed', 'cancelled'], true)) {
+        continue;
+    }
+    $unpaidContractOwed += max(0.0, round((float)$c['total_amount'] - (float)$c['total_paid'], 2));
 }
-$unpaidContractOwed = max(0, $totalContractAmount - $totalContractPaid);
+$unpaidContractOwed = round($unpaidContractOwed, 2);
 
 // Check official staff loans & advances from fin_staff_loans
 $officialLoansStmt = db()->prepare("
@@ -122,23 +219,11 @@ foreach ($officialLoans as $ol) {
     $totalOfficialDebt += (float)$ol['remaining_amount'];
 }
 
-// Check legacy expenses advances (if any)
-$advancesStmt = db()->prepare("
-    SELECT * FROM fin_expenses 
-    WHERE (recipient_name LIKE ? OR description LIKE ?) 
-      AND (category LIKE '%ብድር%' OR category LIKE '%ቅድመ%' OR category LIKE '%loan%' OR category LIKE '%advance%')
-      AND status = 'approved'
-    ORDER BY expense_date DESC
-");
-$advancesStmt->execute(['%' . $emp['full_name'] . '%', '%' . $emp['full_name'] . '%']);
-$advances = $advancesStmt->fetchAll();
-
-$totalExpensesDebt = 0;
-foreach ($advances as $adv) {
-    $totalExpensesDebt += (float)$adv['amount'];
-}
-
-$totalEmployeeDebt = $totalOfficialDebt + $totalExpensesDebt;
+// Debt is the official loan ledger ONLY. The fin_expenses mirror rows
+// written when a loan is issued are an audit copy of the same money —
+// summing them here (by name LIKE) double-counted every loan and could
+// pin another employee's expense on this one.
+$totalEmployeeDebt = round($totalOfficialDebt, 2);
 
 // Fetch operational expenses where this employee was recipient for company work (e.g., fuel, supplies, feed)
 $workExpensesStmt = db()->prepare("
@@ -155,6 +240,10 @@ $totalWorkExpenses = 0;
 foreach ($workExpenses as $we) {
     $totalWorkExpenses += (float)$we['amount'];
 }
+
+// Net settlement preview: debt offsets salary owed, rest is cash.
+$settlementOffset = round(min($unpaidSalaryOwed, $totalEmployeeDebt), 2);
+$settlementCash   = round($unpaidSalaryOwed - $settlementOffset, 2);
 
 // Clearance calculations
 $employeeIsDebtFree = ($totalEmployeeDebt == 0);
@@ -229,7 +318,7 @@ require_once __DIR__ . '/../../includes/header.php';
             <!-- Quick Settlement Disburse Dialog -->
             <details class="no-print">
                 <summary class="btn success" style="padding:8px 16px;font-size:13px;font-weight:700;cursor:pointer;background:#2e7d32;border-color:#2e7d32;color:#fff">
-                    💳 ያልተከፈለውን ቀሪ ደመወዝ አሁኑኑ ክፈል (<?= number_format($unpaidSalaryOwed, 2) ?> ETB)
+                    💳 ያልተከፈለውን ቀሪ ደመወዝ አሁኑኑ ክፈል (ጥሬ <?= number_format($settlementCash, 2) ?> ETB<?= $settlementOffset > 0 ? ' + የዕዳ ማወራረጃ ' . number_format($settlementOffset, 2) . ' ETB' : '' ?>)
                 </summary>
                 <div style="position:absolute;z-index:99;right:20px;background:#fff;border:1px solid #ccc;padding:16px;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,0.2);width:320px;margin-top:6px">
                     <h4 style="margin:0 0 10px 0;font-size:14px;color:#1b5e20">የስራ መልቀቂያ ደመወዝ ክፍያ ማስተላለፊያ</h4>
@@ -237,6 +326,12 @@ require_once __DIR__ . '/../../includes/header.php';
                         <div style="margin-bottom:10px">
                             <label style="font-size:12px;font-weight:700;display:block;margin-bottom:4px">የሚከፈለው ቀሪ መጠን፦</label>
                             <input type="text" readonly value="<?= number_format($unpaidSalaryOwed, 2) ?> ETB" style="width:100%;padding:6px;font-weight:800;background:#f5f5f5;border:1px solid #ddd">
+                            <?php if ($settlementOffset > 0): ?>
+                            <div style="font-size:12px;margin-top:6px;color:#475569">
+                                የብድር ዕዳ ማወራረጃ፦ <strong><?= number_format($settlementOffset, 2) ?> ETB</strong> (ከደመወዙ ይቆረጣል)<br>
+                                በእጅ የሚከፈል ጥሬ ገንዘብ፦ <strong style="color:#1b5e20"><?= number_format($settlementCash, 2) ?> ETB</strong>
+                            </div>
+                            <?php endif; ?>
                         </div>
                         <div style="margin-bottom:12px">
                             <label style="font-size:12px;font-weight:700;display:block;margin-bottom:4px">ክፍያው የሚወጣበት ባንክ / ካዝና፦</label>
@@ -385,7 +480,7 @@ require_once __DIR__ . '/../../includes/header.php';
         <?php if ($unpaidSalaryOwed > 0.01): ?>
             <div style="background:#fffde7;padding:12px 18px;border-top:1px solid #fff59d;font-size:13px;color:#827717;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
                 <div>
-                    💡 <strong>የመጨረሻ የስራ መልቀቂያ ሂሳብ (Final Settlement)፦</strong> ሰራተኛዋ ስራዋን ስታጠናቅቅ ድርጅቱ <strong><?= number_format($unpaidSalaryOwed, 2) ?> ETB</strong> ከፍሎ ሂሳቡን በሙሉ ያጠናቅቃል።
+                    💡 <strong>የመጨረሻ የስራ መልቀቂያ ሂሳብ (Final Settlement)፦</strong> ቀሪ ደመወዝ <strong><?= number_format($unpaidSalaryOwed, 2) ?> ETB</strong><?php if ($settlementOffset > 0): ?> — የብድር ዕዳ <strong><?= number_format($settlementOffset, 2) ?> ETB</strong> ተቆርጦ በእጅ የሚከፈለው <strong><?= number_format($settlementCash, 2) ?> ETB</strong> ነው<?php endif; ?>።
                 </div>
             </div>
         <?php endif; ?>
@@ -399,7 +494,7 @@ require_once __DIR__ . '/../../includes/header.php';
         <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:12px">
             <div class="stat-pill" style="border-left:4px solid #1976d2">
                 <div style="font-size:11px;color:#666">የተዘጋጁ የደመወዝ ወራት</div>
-                <strong style="font-size:18px;color:#0d47a1"><?= count($payslips) ?> ወራት</strong>
+                <strong style="font-size:18px;color:#0d47a1"><?= count($finalizedPayslips) ?> ወራት</strong>
             </div>
             <div class="stat-pill" style="border-left:4px solid #00838f">
                 <div style="font-size:11px;color:#666">ጠቅላላ የተሰራ የተጣራ ደመወዝ</div>
@@ -437,9 +532,10 @@ require_once __DIR__ . '/../../includes/header.php';
                     </tr>
                 </thead>
                 <tbody>
-                    <?php foreach ($payslips as $ps): 
+                    <?php foreach ($payslips as $ps):
+                        $isDraft = (($ps['run_status'] ?? '') !== 'finalized');
                         $rem = max(0, (float)$ps['net_pay'] - (float)$ps['total_paid']);
-                        $isFullyPaid = ($rem <= 0.01);
+                        $isFullyPaid = (!$isDraft && $rem <= 0.01);
                     ?>
                         <tr style="border-bottom:1px solid #e2e8f0;background:<?= !$isFullyPaid ? 'rgba(230,81,0,0.03)' : '' ?>">
                             <td style="padding:7px 8px;font-weight:600">
@@ -451,7 +547,9 @@ require_once __DIR__ . '/../../includes/header.php';
                             <td style="padding:7px 8px"><strong><?= number_format($ps['net_pay'], 2) ?></strong></td>
                             <td style="padding:7px 8px;color:#1b5e20;font-weight:700"><?= number_format($ps['total_paid'], 2) ?> ETB</td>
                             <td style="padding:7px 8px">
-                                <?php if ($isFullyPaid): ?>
+                                <?php if ($isDraft): ?>
+                                    <span style="color:#64748b;font-weight:700">ረቂቅ (Draft — በድምሩ አልተቆጠረም)</span>
+                                <?php elseif ($isFullyPaid): ?>
                                     <span style="color:#2e7d32;font-weight:700">✓ ሙሉ የተከፈለ</span>
                                 <?php else: ?>
                                     <span style="color:#e65100;font-weight:800">⏳ ቀሪ <?= number_format($rem, 2) ?> ETB</span>

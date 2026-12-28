@@ -16,6 +16,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_employee_card'
     $emergencyContact = trim($_POST['emergency_contact'] ?? '');
     $emergencyPhone = trim($_POST['emergency_contact_phone'] ?? '');
 
+    $targetChk = db()->prepare("SELECT COUNT(*) FROM employees WHERE id = ?");
+    $targetChk->execute([$targetId]);
+    if ($targetId <= 0 || (int) $targetChk->fetchColumn() === 0) {
+        flash(current_locale() === 'am' ? 'ሰራተኛው አልተገኘም።' : 'Employee not found.', 'error');
+        header('Location: ' . BASE_URL . '/modules/employees/list.php');
+        exit;
+    }
+    if (empty($fullName)) {
+        flash(current_locale() === 'am' ? 'ሙሉ ስም ያስፈልጋል።' : 'Full name is required.', 'error');
+        header('Location: ' . BASE_URL . '/modules/employees/id_card.php?id=' . $targetId);
+        exit;
+    }
     if ($targetId > 0 && !empty($fullName)) {
         $stmt = db()->prepare(
             "UPDATE employees 
@@ -37,21 +49,10 @@ if (!$isHrOrManager && current_user()) {
     $stmtChk->execute([(int)current_user()['id']]);
     $chk = $stmtChk->fetchColumn();
     $empId = $chk ? (int) $chk : 0;
-} elseif ($empId <= 0 && current_user()) {
-    // If not specified, look up current logged in employee
-    $stmtChk = db()->prepare("SELECT id FROM employees WHERE user_id = ?");
-    $stmtChk->execute([(int)current_user()['id']]);
-    $chk = $stmtChk->fetchColumn();
-    if ($chk) {
-        $empId = (int) $chk;
-    }
 }
-
+// HR must name the employee explicitly: a missing/invalid id goes back to
+// the directory, never silently to the first employee.
 $allEmployees = db()->query("SELECT id, full_name, employee_number, job_title FROM employees WHERE status != 'terminated' ORDER BY full_name")->fetchAll();
-
-if ($empId <= 0 && $isHrOrManager && !empty($allEmployees)) {
-    $empId = (int)$allEmployees[0]['id'];
-}
 
 $stmtEmp = db()->prepare(
     "SELECT e.*, d.name AS dept_name
@@ -63,29 +64,64 @@ $stmtEmp->execute([$empId]);
 $emp = $stmtEmp->fetch();
 
 if (!$emp) {
-    die("Employee record not found.");
+    flash(current_locale() === 'am' ? 'ሰራተኛው አልተገኘም።' : 'Employee not found.', 'error');
+    header('Location: ' . BASE_URL . ($isHrOrManager ? '/modules/employees/list.php' : '/modules/employees/self_service.php'));
+    exit;
 }
 
 require_once __DIR__ . '/../../includes/header.php';
 
 $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
 $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-$verifyUrl = $scheme . '://' . $host . BASE_URL . '/modules/employees/id_verify.php?code=' . urlencode($emp['employee_number']);
+// QR verification uses an unguessable per-employee token, never the
+// enumerable employee_number. Generate+store one if empty; if the
+// verify_token column does not exist yet (pre-migration) degrade to no
+// QR instead of breaking the card.
+$verifyToken = !empty($emp['verify_token']) ? (string) $emp['verify_token'] : '';
+if ($verifyToken === '') {
+    try {
+        $candidate = bin2hex(random_bytes(16));
+        $upd = db()->prepare("UPDATE employees SET verify_token = ? WHERE id = ? AND (verify_token IS NULL OR verify_token = '')");
+        $upd->execute([$candidate, (int) $emp['id']]);
+        if ($upd->rowCount() > 0) {
+            $verifyToken = $candidate;
+        } else {
+            $reChk = db()->prepare("SELECT verify_token FROM employees WHERE id = ?");
+            $reChk->execute([(int) $emp['id']]);
+            $verifyToken = (string) ($reChk->fetchColumn() ?: '');
+        }
+    } catch (Throwable) {
+        $verifyToken = '';
+    }
+}
+$verifyUrl = $verifyToken !== ''
+    ? $scheme . '://' . $host . BASE_URL . '/modules/employees/id_verify.php?code=' . urlencode($verifyToken)
+    : '';
 
-// Generate Fayda-style FAN format: e.g. FAN 9410 8241 1902
-$fanNumber = !empty($emp['national_id']) ? $emp['national_id'] : 'FAN ' . rand(7000, 9999) . ' ' . rand(1000, 9999) . ' ' . str_pad((string)$emp['id'], 4, '0', STR_PAD_LEFT);
+// Never fabricate a FAN or emergency contact: show — when not recorded.
+$fanNumber = !empty($emp['national_id']) ? $emp['national_id'] : '—';
 $amharicName = !empty($emp['amharic_name']) ? $emp['amharic_name'] : $emp['full_name'];
-$rawHireDate = !empty($emp['hire_date']) ? $emp['hire_date'] : date('Y-m-d');
-$issueDateEth = eth_date($rawHireDate);
-$rawExpiryDate = date('Y-m-d', strtotime('+5 years', strtotime($rawHireDate)));
+// Expiry is never in the past: use a stored future expiry if there is
+// one, otherwise the card is issued today and expires in 5 years.
+$storedExpiry = $emp['id_card_expiry'] ?? $emp['card_expiry_date'] ?? $emp['expiry_date'] ?? null;
+$storedIssue  = $emp['id_card_issue_date'] ?? $emp['card_issue_date'] ?? $emp['issue_date'] ?? null;
+if (!empty($storedExpiry) && $storedExpiry >= date('Y-m-d')) {
+    $rawExpiryDate = $storedExpiry;
+    $rawIssueDate  = !empty($storedIssue) ? $storedIssue : date('Y-m-d', strtotime('-5 years', strtotime($storedExpiry)));
+} else {
+    $rawIssueDate  = date('Y-m-d');
+    $rawExpiryDate = date('Y-m-d', strtotime('+5 years'));
+}
+$issueDateEth = eth_date($rawIssueDate);
 $expiryDateEth = eth_date($rawExpiryDate);
-$emergencyName = !empty($emp['emergency_contact']) ? $emp['emergency_contact'] : 'ተጠሪ አልተጠቀሰም';
-$emergencyPhone = !empty($emp['emergency_contact_phone']) ? $emp['emergency_contact_phone'] : (!empty($emp['phone_alt']) ? $emp['phone_alt'] : ($emp['phone'] ?: '+251 911 00 00 00'));
+$emergencyName = !empty($emp['emergency_contact']) ? $emp['emergency_contact'] : '—';
+$emergencyPhone = !empty($emp['emergency_contact_phone']) ? $emp['emergency_contact_phone'] : (!empty($emp['phone_alt']) ? $emp['phone_alt'] : '—');
 
 
 // Generate 100% Offline QR Code using includes/qrcode.php
 $qrDataUri = '';
 try {
+    if ($verifyUrl === '') throw new RuntimeException('No verify token available.');
     require_once __DIR__ . '/../../includes/qrcode.php';
     $qr = new QRCode($verifyUrl, ['w' => 100, 'h' => 100, 's' => 'qrh', 'fc' => '1e5631']);
     $img = $qr->render_image();
@@ -600,7 +636,7 @@ try {
                     <table class="fayda-back-table">
                         <tr>
                             <td class="lbl">ስልክ (Phone):</td>
-                            <td class="val"><?= h($emp['phone'] ?: '+251 911 00 00 00') ?></td>
+                            <td class="val"><?= h($emp['phone'] ?: '—') ?></td>
                         </tr>
                         <tr>
                             <td class="lbl">የአደጋ ጊዜ ተጠሪ ስም:</td>

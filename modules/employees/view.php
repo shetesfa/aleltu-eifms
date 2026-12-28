@@ -5,27 +5,99 @@ require_role(['super_admin', 'general_manager', 'hr_officer']);
 
 $id = (int) ($_GET['id'] ?? 0);
 
-$emp = $id > 0 ? db()->query("SELECT e.*, d.name AS department_name FROM employees e LEFT JOIN departments d ON d.id = e.department_id WHERE e.id = {$id}")->fetch() : null;
+$empStmt = db()->prepare("SELECT e.*, d.name AS department_name FROM employees e LEFT JOIN departments d ON d.id = e.department_id WHERE e.id = ?");
+$empStmt->execute([$id]);
+$emp = $id > 0 ? $empStmt->fetch() : null;
 if (!$emp) {
-    $firstId = db()->query("SELECT id FROM employees WHERE status != 'terminated' ORDER BY id ASC LIMIT 1")->fetchColumn();
-    if ($firstId) {
-        $id = (int)$firstId;
-        $emp = db()->query("SELECT e.*, d.name AS department_name FROM employees e LEFT JOIN departments d ON d.id = e.department_id WHERE e.id = {$id}")->fetch();
-    } else {
-        flash('No employee records found.', 'error');
-        header('Location: ' . BASE_URL . '/modules/employees/list.php');
-        exit;
-    }
+    // Missing/invalid id: never fall back to the first employee (a POST
+    // must never silently act on a default record either).
+    flash(current_locale() === 'am' ? 'ሰራተኛው አልተገኘም።' : 'Employee not found.', 'error');
+    header('Location: ' . BASE_URL . '/modules/employees/list.php');
+    exit;
 }
+
+// Actual role of the actor (has_role() always passes super_admin, so it
+// cannot tell an hr_officer apart).
+$actorRole = current_user()['role'] ?? current_user()['role_name'] ?? '';
+$linkedRoleStmt = db()->prepare(
+    "SELECT r.name FROM employees e JOIN users u ON u.id = e.user_id
+     JOIN roles r ON r.id = u.role_id WHERE e.id = ? LIMIT 1"
+);
+$linkedRoleStmt->execute([$id]);
+$linkedUserRole = $linkedRoleStmt->fetchColumn() ?: null;
+// hr_officer may not link/unlink/terminate/status-change an employee whose
+// linked login is a super_admin / general_manager / finance_officer.
+$hrRestrictedTarget = $actorRole === 'hr_officer'
+    && in_array($linkedUserRole, ['super_admin', 'general_manager', 'finance_officer'], true);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
-        if (isset($_POST['link_user'])) {
+        if (isset($_POST['edit_employee'])) {
+            $salaryRaw = trim($_POST['base_salary'] ?? '');
+            if ($salaryRaw !== '' && (!is_numeric($salaryRaw) || (float) $salaryRaw < 0)) {
+                throw new InvalidArgumentException('Base salary must be a number of 0 or more.');
+            }
+            $deptId = ($_POST['department_id'] ?? '') !== '' ? (int) $_POST['department_id'] : null;
+            if ($deptId !== null) {
+                $deptChk = db()->prepare("SELECT COUNT(*) FROM departments WHERE id = ?");
+                $deptChk->execute([$deptId]);
+                if ((int) $deptChk->fetchColumn() === 0) {
+                    throw new InvalidArgumentException('Selected department does not exist.');
+                }
+            }
+            $empType = $_POST['employment_type'] ?? '';
+            if (!in_array($empType, ['permanent', 'contract', 'daily', 'temporary'], true)) {
+                throw new InvalidArgumentException('Invalid employment type.');
+            }
+            $hireDate = trim($_POST['hire_date'] ?? '');
+            if ($hireDate !== '') {
+                $hireDt = DateTime::createFromFormat('Y-m-d', $hireDate);
+                if (!$hireDt || $hireDt->format('Y-m-d') !== $hireDate) {
+                    throw new InvalidArgumentException('Invalid hire date.');
+                }
+                if ($hireDate > date('Y-m-d')) {
+                    throw new InvalidArgumentException('Hire date cannot be in the future.');
+                }
+            }
+            $nationalId = trim($_POST['national_id'] ?? '');
+            $phone      = trim($_POST['phone'] ?? '');
+            $position   = trim($_POST['job_title'] ?? '');
+            db()->prepare(
+                "UPDATE employees
+                 SET base_salary = ?, department_id = ?, employment_type = ?,
+                     hire_date = ?, national_id = ?, phone = ?, job_title = ?
+                 WHERE id = ?"
+            )->execute([
+                $salaryRaw === '' ? null : (float) $salaryRaw,
+                $deptId,
+                $empType,
+                $hireDate === '' ? null : $hireDate,
+                $nationalId === '' ? null : $nationalId,
+                $phone === '' ? null : $phone,
+                $position === '' ? null : $position,
+                $id,
+            ]);
+            log_activity('employees', 'update', 'employees', $id, 'HR edited employee details (salary/department/type/hire date/national id/phone/position).');
+            flash(current_locale() === 'am' ? '✓ የሰራተኛው መረጃ ተዘምኗል።' : 'Employee details updated.');
+        } elseif (isset($_POST['link_user'])) {
+            if ($hrRestrictedTarget) {
+                throw new RuntimeException('HR officer cannot link/unlink an employee whose login is a super admin, general manager or finance officer.');
+            }
             $newUserId = $_POST['user_id'] !== '' ? (int) $_POST['user_id'] : null;
+            if ($actorRole === 'hr_officer' && $newUserId !== null) {
+                $newRoleStmt = db()->prepare("SELECT r.name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ? LIMIT 1");
+                $newRoleStmt->execute([$newUserId]);
+                if (in_array($newRoleStmt->fetchColumn(), ['super_admin', 'general_manager', 'finance_officer'], true)) {
+                    throw new RuntimeException('HR officer cannot link a super admin, general manager or finance officer login to an employee.');
+                }
+            }
             employee_link_user($id, $newUserId);
             flash(t('ss.login_updated', 'Self-service login account updated.'));
         } elseif (isset($_POST['change_status'])) {
+            if ($hrRestrictedTarget) {
+                throw new RuntimeException('HR officer cannot change the status of an employee whose login is a super admin, general manager or finance officer.');
+            }
             $newStatus = $_POST['new_status'] ?? 'active';
             if (!in_array($newStatus, ['active', 'on_leave', 'inactive', 'terminated'], true)) {
                 throw new InvalidArgumentException('Invalid employment status.');
@@ -38,17 +110,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $oldStatus = $emp['status'];
             db()->beginTransaction();
 
-            // Update employee status
-            db()->prepare("UPDATE employees SET status = ? WHERE id = ?")->execute([$newStatus, $id]);
+            // Update employee status (+ termination_date for final-pay
+            // proration when the sql/023 column exists)
+            try {
+                if ($newStatus === 'terminated') {
+                    db()->prepare("UPDATE employees SET status = ?, termination_date = CURDATE() WHERE id = ?")->execute([$newStatus, $id]);
+                } elseif ($oldStatus === 'terminated') {
+                    db()->prepare("UPDATE employees SET status = ?, termination_date = NULL WHERE id = ?")->execute([$newStatus, $id]);
+                } else {
+                    db()->prepare("UPDATE employees SET status = ? WHERE id = ?")->execute([$newStatus, $id]);
+                }
+            } catch (Throwable) {
+                db()->prepare("UPDATE employees SET status = ? WHERE id = ?")->execute([$newStatus, $id]);
+            }
 
-            // Keep linked user login in sync: active/on_leave keep access; inactive/terminated disable login & revoke API token
+            // inactive/terminated disables the linked login & revokes its
+            // API token. Reactivation deliberately does NOT touch
+            // is_active: an account an admin deactivated for another
+            // reason must stay deactivated until re-enabled separately.
+            $loginLeftInactive = false;
             if ($emp['user_id']) {
                 if (in_array($newStatus, ['inactive', 'terminated'], true)) {
                     db()->prepare("UPDATE users SET is_active = 0, api_token = NULL, api_token_expires_at = NULL WHERE id = ?")
                         ->execute([(int)$emp['user_id']]);
                 } else {
-                    db()->prepare("UPDATE users SET is_active = 1 WHERE id = ?")
-                        ->execute([(int)$emp['user_id']]);
+                    $activeChk = db()->prepare("SELECT is_active FROM users WHERE id = ?");
+                    $activeChk->execute([(int)$emp['user_id']]);
+                    $loginLeftInactive = (int) $activeChk->fetchColumn() === 0;
                 }
             }
 
@@ -58,7 +146,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             db()->commit();
             log_activity('employees', 'update', 'employees', $id, "Changed employee status from {$oldStatus} to {$newStatus}. Reason: {$reason}");
-            flash("Employment status updated to {$newStatus}.");
+            flash("Employment status updated to {$newStatus}."
+                . ($loginLeftInactive ? ' Note: the linked login account is still inactive and was left as-is; re-enable it separately if needed.' : ''));
         }
         header("Location: " . BASE_URL . "/modules/employees/view.php?id={$id}");
         exit;
@@ -74,6 +163,8 @@ $linkedUser = null;
 if ($emp['user_id']) {
     $linkedUser = db()->query("SELECT id, name, email, is_active FROM users WHERE id = " . (int) $emp['user_id'])->fetch();
 }
+
+$departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fetchAll();
 
 $availableUsersStmt = db()->prepare(
     "SELECT u.id, u.name, u.email FROM users u
@@ -132,7 +223,8 @@ $statusLogs = $statusLogs->fetchAll();
                 <select name="new_status" required>
                     <option value="active" <?= $emp['status'] === 'active' ? 'selected' : '' ?>>Active (Working)</option>
                     <option value="on_leave" <?= $emp['status'] === 'on_leave' ? 'selected' : '' ?>>On Approved Leave</option>
-                    <option value="terminated" <?= $emp['status'] === 'terminated' ? 'selected' : '' ?>>Terminated / Inactive (Not Working)</option>
+                    <option value="inactive" <?= $emp['status'] === 'inactive' ? 'selected' : '' ?>>Inactive (Temporarily Not Working)</option>
+                    <option value="terminated" <?= $emp['status'] === 'terminated' ? 'selected' : '' ?>>Terminated (No Longer Employed)</option>
                 </select>
             </div>
             <div class="form-group">
@@ -180,6 +272,58 @@ $statusLogs = $statusLogs->fetchAll();
             <button class="btn secondary" type="submit">Save Link</button>
         </form>
     </div>
+</div>
+
+<!-- HR Edit Employee Details -->
+<div class="card" style="margin-bottom:20px">
+    <h3 style="margin-top:0">✏️ <?= current_locale() === 'am' ? 'የሰራተኛ መረጃ አርትዕ' : 'Edit Employee Details' ?></h3>
+    <form method="post"><?= csrf_field() ?>
+        <input type="hidden" name="edit_employee" value="1">
+        <div class="form-row">
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'መሰረታዊ ደመወዝ (ETB)' : 'Base Salary (ETB)' ?></label>
+                <input type="number" step="0.01" min="0" name="base_salary" value="<?= h($emp['base_salary'] ?? '') ?>">
+            </div>
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'መምሪያ / የስራ ክፍል' : 'Department' ?></label>
+                <select name="department_id">
+                    <option value="">— <?= current_locale() === 'am' ? 'ያልተመደበ' : 'None' ?> —</option>
+                    <?php foreach ($departments as $d): ?>
+                        <option value="<?= (int) $d['id'] ?>" <?= (int) ($emp['department_id'] ?? 0) === (int) $d['id'] ? 'selected' : '' ?>><?= h($d['name']) ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+        </div>
+        <div class="form-row">
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'የቅጥር አይነት' : 'Employment Type' ?></label>
+                <select name="employment_type" required>
+                    <?php foreach (['permanent' => 'Permanent', 'contract' => 'Contract', 'daily' => 'Daily', 'temporary' => 'Temporary'] as $typeVal => $typeLabel): ?>
+                        <option value="<?= $typeVal ?>" <?= ($emp['employment_type'] ?? 'permanent') === $typeVal ? 'selected' : '' ?>><?= $typeLabel ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'የተቀጠሩበት ቀን' : 'Hire Date' ?></label>
+                <input type="date" name="hire_date" max="<?= date('Y-m-d') ?>" value="<?= h($emp['hire_date'] ?? '') ?>">
+            </div>
+        </div>
+        <div class="form-row">
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'ብሔራዊ መታወቂያ / ፋይዳ (National ID)' : 'National ID' ?></label>
+                <input type="text" name="national_id" value="<?= h($emp['national_id'] ?? '') ?>">
+            </div>
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'ስልክ ቁጥር' : 'Phone' ?></label>
+                <input type="tel" name="phone" value="<?= h($emp['phone'] ?? '') ?>">
+            </div>
+        </div>
+        <div class="form-group">
+            <label><?= current_locale() === 'am' ? 'የስራ መደብ / ኃላፊነት' : 'Position / Job Title' ?></label>
+            <input type="text" name="job_title" value="<?= h($emp['job_title'] ?? '') ?>">
+        </div>
+        <button class="btn" type="submit"><?= current_locale() === 'am' ? 'ለውጦቹን አስቀምጥ' : 'Save Changes' ?></button>
+    </form>
 </div>
 
 <!-- Status Change Audit Trail -->

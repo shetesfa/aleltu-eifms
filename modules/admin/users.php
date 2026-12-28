@@ -80,7 +80,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['create_user'])) {
             $jobTitleLabel = ucwords(str_replace('_', ' ', $roleSlug ?: 'Staff'));
             $empLinked = false;
             $empLinkErr = null;
-            for ($attempt = 0; $attempt < 3; $attempt++) {
+            // If HR already registered this person as an (unlinked)
+            // employee, link that record instead of creating a duplicate.
+            // Only when exactly one unlinked same-name record exists —
+            // with several, guessing would link the wrong person.
+            $sameName = db()->prepare(
+                "SELECT id FROM employees
+                 WHERE user_id IS NULL AND LOWER(TRIM(full_name)) = LOWER(TRIM(?))
+                   AND status NOT IN ('terminated', 'inactive')
+                 ORDER BY id LIMIT 2"
+            );
+            $sameName->execute([$name]);
+            $sameNameIds = $sameName->fetchAll(PDO::FETCH_COLUMN);
+            if (count($sameNameIds) === 1) {
+                $linkStmt = db()->prepare(
+                    "UPDATE employees SET user_id = ?, department_id = COALESCE(department_id, ?)
+                     WHERE id = ? AND user_id IS NULL"
+                );
+                $linkStmt->execute([$newId, $dept_id, (int)$sameNameIds[0]]);
+                $empLinked = $linkStmt->rowCount() === 1;
+            }
+            for ($attempt = 0; !$empLinked && $attempt < 3; $attempt++) {
                 try {
                     $empNum = employee_generate_number();
                     db()->prepare(
@@ -123,8 +143,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['edit_user'])) {
     $role_id = (int) ($_POST['role_id'] ?? 0);
     $dept_id = ($_POST['department_id'] ?? '') !== '' ? (int) $_POST['department_id'] : null;
 
+    // Promotion guard: an employee-linked user must never become
+    // super_admin (the owner account must not sit on payroll/attendance,
+    // and a terminated employee row must not lock the admin out).
+    $newRoleStmt = db()->prepare("SELECT name FROM roles WHERE id = ?");
+    $newRoleStmt->execute([$role_id]);
+    $newRoleSlug = (string)$newRoleStmt->fetchColumn();
+    $curRoleStmt = db()->prepare("SELECT r.name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ?");
+    $curRoleStmt->execute([$uid]);
+    $curRoleSlug = (string)$curRoleStmt->fetchColumn();
+    $linkedEmpStmt = db()->prepare("SELECT COUNT(*) FROM employees WHERE user_id = ?");
+    $linkedEmpStmt->execute([$uid]);
+    $isEmployeeLinked = (int)$linkedEmpStmt->fetchColumn() > 0;
+
     if ($uid === (int) current_user()['id'] && $role_id !== (int) db()->query("SELECT role_id FROM users WHERE id = $uid")->fetchColumn()) {
         flash("You cannot change your own role.", 'error');
+    } elseif ($newRoleSlug === 'super_admin' && $curRoleSlug !== 'super_admin' && $isEmployeeLinked) {
+        flash(current_locale() === 'am'
+            ? 'ከሰራተኛ መዝገብ ጋር የተያያዘ ተጠቃሚ ወደ የበላይ ኃላፊ (super_admin) ሊሻሻል አይችልም። መጀመሪያ ትስስሩን ይፍቱ ወይም የተለየ አካውንት ይፍጠሩ።'
+            : 'An employee-linked user cannot be promoted to super_admin. Unlink the employee record first or create a separate account.', 'error');
     } elseif ($name !== '' && $role_id > 0) {
         db()->prepare("UPDATE users SET name = ?, role_id = ?, department_id = ? WHERE id = ?")->execute([$name, $role_id, $dept_id, $uid]);
         log_activity('admin', 'update', 'users', $uid, "User profile updated by admin");

@@ -74,17 +74,18 @@ if (!$emp) {
 
 $empId = (int)$emp['id'];
 
-// Attendance stats (last 30 days)
+// Attendance stats (last 30 days including today)
 $attendanceSummary = db()->prepare(
     "SELECT status, COUNT(*) AS cnt FROM attendance
-     WHERE employee_id = ? AND attendance_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+     WHERE employee_id = ? AND attendance_date >= DATE_SUB(CURDATE(), INTERVAL 29 DAY)
      GROUP BY status"
 );
 $attendanceSummary->execute([$empId]);
 $attRows = $attendanceSummary->fetchAll();
 $attByStatus = [];
 foreach ($attRows as $r) $attByStatus[$r['status']] = (int)$r['cnt'];
-$presentDays = ($attByStatus['present'] ?? 0) + ($attByStatus['half_day'] ?? 0);
+$presentDays = ($attByStatus['present'] ?? 0) + 0.5 * ($attByStatus['half_day'] ?? 0);
+$presentDaysLabel = rtrim(rtrim(number_format($presentDays, 1), '0'), '.');
 $absentDays  = $attByStatus['absent'] ?? 0;
 
 $todayAttStmt = db()->prepare(
@@ -121,7 +122,7 @@ $myPayslips = db()->prepare(
     "SELECT p.*, r.period_start, r.period_end, r.status AS run_status
      FROM fin_payslips p
      JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
-     WHERE p.employee_id = ?
+     WHERE p.employee_id = ? AND r.status = 'finalized'
      ORDER BY r.id DESC LIMIT 6"
 );
 $myPayslips->execute([$empId]);
@@ -216,7 +217,7 @@ $greeting = $hour < 12
             📅 <?= current_locale() === 'am' ? 'የተገኘሁባቸው ቀናት (30 ቀናት)' : 'Present Days (30 Days)' ?>
         </div>
         <div class="value" style="color:var(--success, #2e7d32);font-size:26px;font-weight:bold;margin-top:6px;">
-            <?= $presentDays ?> <span style="font-size:13px;color:var(--text-muted);font-weight:normal;">/ 30</span>
+            <?= $presentDaysLabel ?> <span style="font-size:13px;color:var(--text-muted);font-weight:normal;">/ 30</span>
         </div>
     </div>
 
@@ -258,7 +259,7 @@ $greeting = $hour < 12
     <div class="card" style="border-radius:12px;padding:22px;box-shadow:0 4px 18px rgba(0,0,0,0.04);border:1px solid var(--border);">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
             <h3 style="margin:0;font-size:17px;display:flex;align-items:center;gap:8px;">
-                <span>📅</span> <?= current_locale() === 'am' ? 'የመገኘት ታሪክ (ያለፉት 14 ቀናት)' : 'My Recent Attendance' ?>
+                <span>📅</span> <?= current_locale() === 'am' ? 'የመገኘት ታሪክ (የመጨረሻ 14 መዝገቦች)' : 'My Recent Attendance (last 14 records)' ?>
             </h3>
         </div>
         <div style="overflow-x:auto;">

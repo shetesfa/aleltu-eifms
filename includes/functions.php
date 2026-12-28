@@ -904,67 +904,189 @@ function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $
 
 /* ===================== EMPLOYEE MANAGEMENT (SAD section 5.8) ===================== */
 
+// Strict Y-m-d date check (rejects 2026-02-31, 28/12/2026, etc.).
+function hr_valid_date(string $date): bool
+{
+    $dt = DateTimeImmutable::createFromFormat('Y-m-d', $date);
+    return $dt !== false && $dt->format('Y-m-d') === $date;
+}
+
 function employee_register(array $data): int
 {
+    $am = current_locale() === 'am';
+    $fullName = trim((string)($data['full_name'] ?? ''));
+    if ($fullName === '') {
+        throw new InvalidArgumentException($am ? 'የሰራተኛው ሙሉ ስም የግዴታ ነው።' : 'Employee full name is required.');
+    }
+
+    $salary = null;
+    if (isset($data['base_salary']) && $data['base_salary'] !== '' && $data['base_salary'] !== null) {
+        if (!is_numeric($data['base_salary']) || (float)$data['base_salary'] < 0) {
+            throw new InvalidArgumentException($am ? 'መሰረታዊ ደመወዝ ከዜሮ ያነሰ ሊሆን አይችልም።' : 'Base salary cannot be negative.');
+        }
+        $salary = (float)$data['base_salary'];
+    }
+
+    $hireDate = !empty($data['hire_date']) ? trim((string)$data['hire_date']) : null;
+    if ($hireDate !== null && (!hr_valid_date($hireDate) || $hireDate > date('Y-m-d'))) {
+        throw new InvalidArgumentException($am ? 'የቅጥር ቀን ትክክለኛ እና ወደፊት ያልሆነ መሆን አለበት።' : 'Hire date must be a valid date and not in the future.');
+    }
+
+    // Employment types offered by modules/employees/add.php; the Amharic
+    // permanent labels are normalised so pension checks stay consistent.
+    $empType = trim((string)($data['employment_type'] ?? 'permanent')) ?: 'permanent';
+    if (in_array($empType, ['ቋሚ', 'ቋሚ ሰራተኛ'], true)) {
+        $empType = 'permanent';
+    }
+    if (!in_array($empType, ['permanent', 'contract', 'daily', 'temporary'], true)) {
+        throw new InvalidArgumentException($am ? 'የቅጥር አይነት ትክክል አይደለም።' : 'Invalid employment type.');
+    }
+
+    $deptId = !empty($data['department_id']) ? (int)$data['department_id'] : null;
+    if ($deptId !== null) {
+        $deptChk = db()->prepare("SELECT id FROM departments WHERE id = ? LIMIT 1");
+        $deptChk->execute([$deptId]);
+        if (!$deptChk->fetchColumn()) {
+            throw new InvalidArgumentException($am ? 'የተመረጠው መምሪያ አልተገኘም።' : 'Selected department does not exist.');
+        }
+    }
+
     $userId = !empty($data['user_id']) ? (int)$data['user_id'] : null;
     if ($userId !== null) {
+        $userChk = db()->prepare(
+            "SELECT r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ? LIMIT 1"
+        );
+        $userChk->execute([$userId]);
+        $linkedRole = $userChk->fetchColumn();
+        if ($linkedRole === false) {
+            throw new InvalidArgumentException($am ? 'የተመረጠው የተጠቃሚ አካውንት አልተገኘም።' : 'Selected user account does not exist.');
+        }
+        // A super_admin account must never double as an employee record:
+        // it would put the owner account on payroll/attendance and let a
+        // terminated employee row lock the admin out.
+        if ($linkedRole === 'super_admin') {
+            throw new InvalidArgumentException($am ? 'የበላይ ኃላፊ (super_admin) አካውንት ከሰራተኛ መዝገብ ጋር ሊያያዝ አይችልም።' : 'A super_admin account cannot be linked to an employee record.');
+        }
         $dupChk = db()->prepare("SELECT id FROM employees WHERE user_id = ? LIMIT 1");
         $dupChk->execute([$userId]);
         if ($dupChk->fetchColumn()) {
             throw new InvalidArgumentException(
-                current_locale() === 'am'
+                $am
                     ? 'ይህ የተጠቃሚ አካውንት ቀድሞ ከሌላ ሰራተኛ ጋር ተያይዟል።'
                     : 'This user account is already linked to an existing employee record.'
             );
         }
     }
-    $stmt = db()->prepare(
-        "INSERT INTO employees (
-            user_id, department_id, employee_number, full_name, amharic_name, job_title,
-            employment_type, national_id, blood_group, emergency_contact, emergency_contact_phone,
-            phone, hire_date, base_salary, is_driver, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')"
-    );
-    $stmt->execute([
-        $userId,
-        !empty($data['department_id']) ? (int)$data['department_id'] : null,
-        $data['employee_number'],
-        $data['full_name'],
-        !empty($data['amharic_name']) ? $data['amharic_name'] : null,
-        !empty($data['job_title']) ? $data['job_title'] : null,
-        !empty($data['employment_type']) ? $data['employment_type'] : 'permanent',
-        !empty($data['national_id']) ? $data['national_id'] : null,
-        $data['blood_group'] ?? null,
-        !empty($data['emergency_contact']) ? $data['emergency_contact'] : null,
-        !empty($data['emergency_contact_phone']) ? $data['emergency_contact_phone'] : null,
-        !empty($data['phone']) ? $data['phone'] : null,
-        !empty($data['hire_date']) ? $data['hire_date'] : null,
-        isset($data['base_salary']) && $data['base_salary'] !== '' ? (float)$data['base_salary'] : null,
-        isset($data['is_driver']) ? 1 : 0,
-    ]);
-    $id = (int) db()->lastInsertId();
-    log_activity('employee', 'create', 'employees', $id, "Registered employee {$data['employee_number']} ({$data['full_name']})");
-    return $id;
+
+    $nationalId = !empty($data['national_id']) ? trim((string)$data['national_id']) : null;
+    if ($nationalId !== null) {
+        $natChk = db()->prepare("SELECT id FROM employees WHERE national_id = ? LIMIT 1");
+        $natChk->execute([$nationalId]);
+        if ($natChk->fetchColumn()) {
+            throw new InvalidArgumentException($am ? 'ይህ የብሔራዊ መታወቂያ ቁጥር ቀድሞ ተመዝግቧል።' : 'This national ID is already registered to another employee.');
+        }
+    }
+
+    $phone = !empty($data['phone']) ? trim((string)$data['phone']) : null;
+    if ($phone !== null) {
+        $phoneChk = db()->prepare(
+            "SELECT id FROM employees WHERE REPLACE(phone, ' ', '') = REPLACE(?, ' ', '') LIMIT 1"
+        );
+        $phoneChk->execute([$phone]);
+        if ($phoneChk->fetchColumn()) {
+            throw new InvalidArgumentException($am ? 'ይህ የስልክ ቁጥር ቀድሞ ለሌላ ሰራተኛ ተመዝግቧል።' : 'This phone number is already registered to another employee.');
+        }
+    }
+
+    // Employee number is always generated server-side (any client-sent
+    // number is ignored); retry on a duplicate-key race.
+    $lastErr = null;
+    for ($attempt = 0; $attempt < 5; $attempt++) {
+        $empNumber = employee_generate_number();
+        try {
+            $stmt = db()->prepare(
+                "INSERT INTO employees (
+                    user_id, department_id, employee_number, full_name, amharic_name, job_title,
+                    employment_type, national_id, blood_group, emergency_contact, emergency_contact_phone,
+                    phone, hire_date, base_salary, is_driver, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')"
+            );
+            $stmt->execute([
+                $userId,
+                $deptId,
+                $empNumber,
+                $fullName,
+                !empty($data['amharic_name']) ? $data['amharic_name'] : null,
+                !empty($data['job_title']) ? $data['job_title'] : null,
+                $empType,
+                $nationalId,
+                $data['blood_group'] ?? null,
+                !empty($data['emergency_contact']) ? $data['emergency_contact'] : null,
+                !empty($data['emergency_contact_phone']) ? $data['emergency_contact_phone'] : null,
+                $phone,
+                $hireDate,
+                $salary,
+                !empty($data['is_driver']) ? 1 : 0,
+            ]);
+            $id = (int) db()->lastInsertId();
+            log_activity('employee', 'create', 'employees', $id, "Registered employee {$empNumber} ({$fullName})");
+            return $id;
+        } catch (PDOException $e) {
+            $lastErr = $e;
+            $isDup = (string)$e->getCode() === '23000' || (int)($e->errorInfo[1] ?? 0) === 1062;
+            if (!$isDup || !str_contains($e->getMessage(), 'employee_number')) {
+                throw $e;
+            }
+            // Duplicate employee_number: loop regenerates from the new MAX.
+        }
+    }
+    throw $lastErr ?? new RuntimeException('Could not generate a unique employee number.');
 }
 
 // FR-EM02: daily attendance capture. One row per employee per day (UNIQUE key
 // in schema.sql enforces this — re-marking the same day updates it instead).
+// Manual marking is present/absent/half_day ONLY: on_leave rows are written
+// exclusively by leave_decide() when leave is approved, so nobody can fake
+// paid leave from the attendance screen or the API.
 function attendance_mark(int $employeeId, string $date, string $status): void
 {
-    if ($status !== 'on_leave') {
-        $leaveChk = db()->prepare("SELECT id FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND ? BETWEEN start_date AND end_date LIMIT 1");
-        $leaveChk->execute([$employeeId, $date]);
-        if ($leaveChk->fetch()) {
-            throw new RuntimeException(current_locale() === 'am' ? 'ሰራተኛው በዚህ ቀን የጸደቀ ፈቃድ ላይ ስለሆነ መገኘቱን መቀየር አይቻልም።' : 'Cannot overwrite attendance on an approved leave date.');
-        }
+    $am = current_locale() === 'am';
+    if (!in_array($status, ['present', 'absent', 'half_day'], true)) {
+        throw new InvalidArgumentException($am
+            ? 'የመገኘት ሁኔታ present / absent / half_day ብቻ መሆን አለበት፤ የፈቃድ (on_leave) ቀን የሚመዘገበው የፈቃድ ጥያቄ ሲጸድቅ ብቻ ነው።'
+            : 'Attendance status must be present, absent or half_day; on_leave is recorded only when a leave request is approved.');
+    }
+    if (!hr_valid_date($date) || $date > date('Y-m-d')) {
+        throw new InvalidArgumentException($am ? 'የመገኘት ቀን ትክክለኛ እና ወደፊት ያልሆነ መሆን አለበት።' : 'Attendance date must be a valid date and not in the future.');
+    }
+    $empChk = db()->prepare("SELECT status FROM employees WHERE id = ? LIMIT 1");
+    $empChk->execute([$employeeId]);
+    $empStatus = $empChk->fetchColumn();
+    if ($empStatus === false) {
+        throw new InvalidArgumentException($am ? 'ሰራተኛው አልተገኘም።' : 'Employee not found.');
+    }
+    if ($empStatus === 'terminated') {
+        throw new InvalidArgumentException($am ? 'የተሰናበተ ሰራተኛ መገኘት ሊመዘገብ አይችልም።' : 'Cannot mark attendance for a terminated employee.');
+    }
+
+    $leaveChk = db()->prepare("SELECT id FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND ? BETWEEN start_date AND end_date LIMIT 1");
+    $leaveChk->execute([$employeeId, $date]);
+    if ($leaveChk->fetch()) {
+        throw new RuntimeException($am ? 'ሰራተኛው በዚህ ቀን የጸደቀ ፈቃድ ላይ ስለሆነ መገኘቱን መቀየር አይቻልም።' : 'Cannot overwrite attendance on an approved leave date.');
+    }
+
+    // check_in_at only for days actually worked; cleared on re-mark to absent.
+    $checkIn = null;
+    if ($status === 'present' || $status === 'half_day') {
+        $checkIn = ($date === date('Y-m-d')) ? date('Y-m-d H:i:s') : $date . ' 08:00:00';
     }
     $stmt = db()->prepare(
         "INSERT INTO attendance (employee_id, attendance_date, check_in_at, status, recorded_by)
-         VALUES (?, ?, NOW(), ?, ?)
-         ON DUPLICATE KEY UPDATE status = VALUES(status), recorded_by = VALUES(recorded_by)"
+         VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE status = VALUES(status), check_in_at = VALUES(check_in_at), recorded_by = VALUES(recorded_by)"
     );
     $uid = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
-    $stmt->execute([$employeeId, $date, $status, $uid]);
+    $stmt->execute([$employeeId, $date, $checkIn, $status, $uid]);
     log_activity('employee', 'create', 'attendance', $employeeId, "Attendance marked {$status} for {$date}");
 }
 
@@ -1010,11 +1132,28 @@ function leave_has_overlap(int $employeeId, string $start, string $end, ?int $ex
 
 function leave_request_create(int $employeeId, string $start, string $end, string $reason): int
 {
+    $am = current_locale() === 'am';
+    if (!hr_valid_date($start) || !hr_valid_date($end)) {
+        throw new InvalidArgumentException($am ? 'የፈቃድ ቀናት ትክክለኛ መሆን አለባቸው።' : 'Leave dates must be valid dates.');
+    }
     if ($end < $start) {
-        throw new InvalidArgumentException(current_locale() === 'am' ? 'የማብቂያ ቀን ከመጀመሪያ ቀን ቀደም ብሎ ሊሆን አይችልም።' : 'End date cannot be earlier than start date.');
+        throw new InvalidArgumentException($am ? 'የማብቂያ ቀን ከመጀመሪያ ቀን ቀደም ብሎ ሊሆን አይችልም።' : 'End date cannot be earlier than start date.');
+    }
+    $empChk = db()->prepare("SELECT status FROM employees WHERE id = ? LIMIT 1");
+    $empChk->execute([$employeeId]);
+    $empStatus = $empChk->fetchColumn();
+    if ($empStatus === false || !in_array($empStatus, ['active', 'on_leave'], true)) {
+        throw new InvalidArgumentException($am ? 'ፈቃድ ሊጠየቅ የሚችለው ለንቁ ሰራተኛ ብቻ ነው።' : 'Leave can only be requested for an active employee.');
+    }
+    if ($start < date('Y-m-d', strtotime('-30 days'))) {
+        throw new InvalidArgumentException($am ? 'የፈቃድ መጀመሪያ ቀን ከ30 ቀናት በፊት ሊሆን አይችልም።' : 'Leave cannot start more than 30 days in the past.');
+    }
+    $durationDays = (int)(new DateTimeImmutable($start))->diff(new DateTimeImmutable($end))->days + 1;
+    if ($durationDays > 60) {
+        throw new InvalidArgumentException($am ? 'አንድ የፈቃድ ጥያቄ ከ60 ቀናት መብለጥ አይችልም።' : 'A single leave request cannot exceed 60 days.');
     }
     if (leave_has_overlap($employeeId, $start, $end)) {
-        throw new RuntimeException(current_locale() === 'am' ? 'ይህ ሰራተኛ በነዚህ ቀናት የተደራረበ የጸደቀ ወይም በመጠባበቅ ላይ ያለ የፈቃድ ጥያቄ አለው (BR-E01)።' : 'This employee already has an overlapping approved or pending leave request (BR-E01).');
+        throw new RuntimeException($am ? 'ይህ ሰራተኛ በነዚህ ቀናት የተደራረበ የጸደቀ ወይም በመጠባበቅ ላይ ያለ የፈቃድ ጥያቄ አለው (BR-E01)።' : 'This employee already has an overlapping approved or pending leave request (BR-E01).');
     }
     $stmt = db()->prepare("INSERT INTO leave_requests (employee_id, start_date, end_date, reason, status) VALUES (?, ?, ?, ?, 'pending')");
     $stmt->execute([$employeeId, $start, $end, $reason ?: null]);
@@ -1028,47 +1167,89 @@ function leave_request(int $employeeId, string $start, string $end, string $reas
     return leave_request_create($employeeId, $start, $end, $reason);
 }
 
+// Reverts employees stuck on status='on_leave' after their approved leave
+// has ended (leave_decide only ever sets it). Returns rows reverted.
+function employee_leave_status_sync(): int
+{
+    $stmt = db()->prepare(
+        "UPDATE employees e SET e.status = 'active'
+         WHERE e.status = 'on_leave'
+           AND NOT EXISTS (
+               SELECT 1 FROM leave_requests lr
+               WHERE lr.employee_id = e.id AND lr.status = 'approved'
+                 AND CURDATE() BETWEEN lr.start_date AND lr.end_date
+           )"
+    );
+    $stmt->execute();
+    return $stmt->rowCount();
+}
+
 // SAD section 7: Manager -> HR approval chain, simplified here to a
 // single-step approve/reject (any super_admin/hr_officer can approve).
+// Only a still-pending request can be decided, exactly once.
 function leave_decide(int $leaveId, string $decision): void
 {
+    $am = current_locale() === 'am';
+    if (!in_array($decision, ['approve', 'reject'], true)) {
+        throw new InvalidArgumentException($am ? 'ውሳኔው approve ወይም reject መሆን አለበት።' : 'Decision must be approve or reject.');
+    }
     $status = $decision === 'approve' ? 'approved' : 'rejected';
-    db()->prepare("UPDATE leave_requests SET status = ? WHERE id = ?")->execute([$status, $leaveId]);
-    log_activity('employee', 'update', 'leave_requests', $leaveId, "Leave {$status}");
 
-    if ($status === 'approved') {
-        $lr = db()->query("SELECT employee_id, start_date, end_date, reason FROM leave_requests WHERE id = {$leaveId}")->fetch();
-        if ($lr) {
-            $empId = (int)$lr['employee_id'];
-            $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
-            $notes = $lr['reason'] ?: 'Approved Leave';
+    $ownsTx = false;
+    if (!db()->inTransaction()) {
+        db()->beginTransaction();
+        $ownsTx = true;
+    }
+    try {
+        $upd = db()->prepare("UPDATE leave_requests SET status = ? WHERE id = ? AND status = 'pending'");
+        $upd->execute([$status, $leaveId]);
+        if ($upd->rowCount() !== 1) {
+            throw new RuntimeException($am
+                ? 'የፈቃድ ጥያቄው አልተገኘም ወይም ቀድሞ ውሳኔ ተሰጥቶበታል።'
+                : 'Leave request not found or already decided.');
+        }
 
-            try {
-                $start = new DateTime($lr['start_date']);
-                $end   = new DateTime($lr['end_date']);
-                $end->modify('+1 day'); // inclusive
+        if ($status === 'approved') {
+            $lrStmt = db()->prepare("SELECT employee_id, start_date, end_date, reason FROM leave_requests WHERE id = ?");
+            $lrStmt->execute([$leaveId]);
+            $lr = $lrStmt->fetch();
+            if ($lr) {
+                $empId = (int)$lr['employee_id'];
+                $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+                $notes = $lr['reason'] ?: 'Approved Leave';
+
+                $start = new DateTimeImmutable($lr['start_date']);
+                $end   = (new DateTimeImmutable($lr['end_date']))->modify('+1 day'); // inclusive
 
                 $upsert = db()->prepare("
-                    INSERT INTO attendance (employee_id, attendance_date, status, notes, recorded_by)
-                    VALUES (?, ?, 'on_leave', ?, ?)
-                    ON DUPLICATE KEY UPDATE status = 'on_leave', notes = VALUES(notes), recorded_by = VALUES(recorded_by)
+                    INSERT INTO attendance (employee_id, attendance_date, check_in_at, status, notes, recorded_by)
+                    VALUES (?, ?, NULL, 'on_leave', ?, ?)
+                    ON DUPLICATE KEY UPDATE status = 'on_leave', check_in_at = NULL, notes = VALUES(notes), recorded_by = VALUES(recorded_by)
                 ");
-
-                $period = new DatePeriod($start, new DateInterval('P1D'), $end);
-                foreach ($period as $dt) {
-                    $dayStr = $dt->format('Y-m-d');
-                    $upsert->execute([$empId, $dayStr, $notes, $userId]);
+                foreach (new DatePeriod($start, new DateInterval('P1D'), $end) as $dt) {
+                    $upsert->execute([$empId, $dt->format('Y-m-d'), $notes, $userId]);
                 }
 
                 $today = date('Y-m-d');
                 if ($today >= $lr['start_date'] && $today <= $lr['end_date']) {
-                    db()->prepare("UPDATE employees SET status = 'on_leave' WHERE id = ?")->execute([$empId]);
+                    // Only an active employee flips to on_leave; never
+                    // resurrect a terminated/inactive record.
+                    db()->prepare("UPDATE employees SET status = 'on_leave' WHERE id = ? AND status = 'active'")
+                        ->execute([$empId]);
                 }
-            } catch (Throwable) {
-                // Keep resilient
             }
         }
+
+        if ($ownsTx && db()->inTransaction()) {
+            db()->commit();
+        }
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) {
+            db()->rollBack();
+        }
+        throw $e;
     }
+    log_activity('employee', 'update', 'leave_requests', $leaveId, "Leave {$status}");
 }
 
 function task_assign(int $employeeId, string $title, string $description, ?string $module, ?string $dueDate, int $assignedBy): int
@@ -1853,25 +2034,126 @@ function budget_variance(array $budget): array
     return ['actual' => $actual, 'variance' => $planned - $actual, 'percent_used' => $planned > 0 ? round(($actual / $planned) * 100, 1) : 0];
 }
 
+// employees.termination_date is added by sql/023; until that migration has
+// run the column may not exist, so payroll queries adapt (cached per request).
+function payroll_has_termination_date(): bool
+{
+    static $has = null;
+    if ($has === null) {
+        try {
+            $stmt = db()->query(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'employees'
+                   AND COLUMN_NAME = 'termination_date'"
+            );
+            $has = (int)$stmt->fetchColumn() > 0;
+        } catch (Throwable) {
+            $has = false;
+        }
+    }
+    return $has;
+}
+
+// Days of [start, end] the employee was actually employed: from hire_date,
+// to termination_date when recorded. A terminated/inactive employee with no
+// termination_date (legacy rows) counts as employed up to their last
+// attendance day in the period — that is the only evidence they worked then.
+function payroll_employed_overlap_days(array $emp, string $start, string $end, ?string $lastAttendance = null): int
+{
+    $from = $start;
+    $hire = (string)($emp['hire_date'] ?? '');
+    if ($hire !== '' && hr_valid_date($hire) && $hire > $from) {
+        $from = $hire;
+    }
+    $to = $end;
+    $term = (string)($emp['termination_date'] ?? '');
+    if ($term !== '' && hr_valid_date($term)) {
+        if ($term < $to) {
+            $to = $term;
+        }
+    } elseif (in_array((string)($emp['status'] ?? ''), ['terminated', 'inactive'], true)) {
+        if ($lastAttendance === null || !hr_valid_date($lastAttendance)) {
+            return 0;
+        }
+        if ($lastAttendance < $to) {
+            $to = $lastAttendance;
+        }
+    }
+    if ($to < $from) {
+        return 0;
+    }
+    return (int)(new DateTimeImmutable($from))->diff(new DateTimeImmutable($to))->days + 1;
+}
+
+// Salary factor for the period itself: a full calendar month pays the full
+// monthly salary; any other period pays period_days/30 of it.
+function payroll_period_factor(string $start, string $end): float
+{
+    $s = new DateTimeImmutable($start);
+    $e = new DateTimeImmutable($end);
+    $isFullMonth = $s->format('d') === '01'
+        && $s->format('Y-m') === $e->format('Y-m')
+        && $e->format('d') === $e->format('t');
+    if ($isFullMonth) {
+        return 1.0;
+    }
+    $days = (int)$s->diff($e)->days + 1;
+    return $days / 30.0;
+}
+
+// Employees payable for a period: base_salary > 0 and employed during the
+// period — including people terminated after (or during) it, who still earn
+// their final pay. Legacy terminated/inactive rows without a
+// termination_date are included only when attendance proves they worked in
+// the period. Each row carries att_count / last_att for coverage checks.
+function payroll_eligible_employees(string $start, string $end): array
+{
+    $termCond = payroll_has_termination_date()
+        ? "((e.termination_date IS NOT NULL AND e.termination_date >= ?)
+            OR (e.termination_date IS NULL AND (e.status IN ('active', 'on_leave') OR COALESCE(a.cnt, 0) > 0)))"
+        : "(e.status IN ('active', 'on_leave') OR COALESCE(a.cnt, 0) > 0)";
+    $params = [$start, $end, $end];
+    if (payroll_has_termination_date()) {
+        $params[] = $start;
+    }
+    $stmt = db()->prepare(
+        "SELECT e.*, COALESCE(a.cnt, 0) AS att_count, a.last_att AS last_att
+         FROM employees e
+         LEFT JOIN (
+             SELECT employee_id, COUNT(*) AS cnt, MAX(attendance_date) AS last_att
+             FROM attendance
+             WHERE attendance_date BETWEEN ? AND ?
+             GROUP BY employee_id
+         ) a ON a.employee_id = e.id
+         WHERE e.base_salary > 0
+           AND (e.hire_date IS NULL OR e.hire_date <= ?)
+           AND {$termCond}
+         ORDER BY e.id"
+    );
+    $stmt->execute($params);
+    return $stmt->fetchAll();
+}
+
 // BR-FN03: payroll cannot be finalized until attendance for the period is
-// fully present (locked). This simplified version just checks that every
-// active employee has at least one attendance row somewhere in the period.
+// complete: every payable employee must have an attendance row for every
+// day they were employed inside the period.
 function payroll_can_finalize(string $start, string $end): bool
 {
+    employee_leave_status_sync();
+
     // International HR Rule: Cannot finalize payroll for future or ongoing uncompleted periods
     $today = date('Y-m-d');
-    if ($end > $today) {
+    if (!hr_valid_date($start) || !hr_valid_date($end) || $end < $start || $end > $today) {
         return false;
     }
 
-    $stmt = db()->prepare(
-        "SELECT COUNT(*) FROM employees e
-         WHERE e.status = 'active' AND e.base_salary > 0 AND NOT EXISTS (
-            SELECT 1 FROM attendance a WHERE a.employee_id = e.id AND a.attendance_date BETWEEN ? AND ?
-         )"
-    );
-    $stmt->execute([$start, $end]);
-    return (int) $stmt->fetchColumn() === 0;
+    foreach (payroll_eligible_employees($start, $end) as $emp) {
+        $overlapDays = payroll_employed_overlap_days($emp, $start, $end, $emp['last_att'] ?? null);
+        if ((int)$emp['att_count'] < $overlapDays) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function payroll_run_create(string $start, string $end): int
@@ -1879,8 +2161,8 @@ function payroll_run_create(string $start, string $end): int
     $today = date('Y-m-d');
     if ($start > $today) {
         throw new InvalidArgumentException(
-            current_locale() === 'am' 
-                ? 'ደመወዝ የሚሰላው ለተሰራ ያለፈ ወር ብቻ ነው። ወደፊት ላልተሰራበት ወር ደመወዝ መፍጠር አይቻልም።' 
+            current_locale() === 'am'
+                ? 'ደመወዝ የሚሰላው ለተሰራ ያለፈ ወር ብቻ ነው። ወደፊት ላልተሰራበት ወር ደመወዝ መፍጠር አይቻልም።'
                 : 'Payroll can only be created for past worked periods in arrears, not in advance.'
         );
     }
@@ -1890,8 +2172,8 @@ function payroll_run_create(string $start, string $end): int
     $overlap->execute([$end, $start]);
     if ($overlap->fetch()) {
         throw new InvalidArgumentException(
-            current_locale() === 'am' 
-                ? 'ለዚህ ወቅት አስቀድሞ የተፈጠረ የደመወዝ ዙር አለ። የተደራረበ የደመወዝ ክፍያ መፍጠር አይቻልም።' 
+            current_locale() === 'am'
+                ? 'ለዚህ ወቅት አስቀድሞ የተፈጠረ የደመወዝ ዙር አለ። የተደራረበ የደመወዝ ክፍያ መፍጠር አይቻልም።'
                 : 'An existing payroll run overlaps with this date range.'
         );
     }
@@ -1909,7 +2191,9 @@ function payroll_run_create(string $start, string $end): int
 }
 
 /**
- * Calculates Ethiopian Employment Income Tax according to Proclamation No. 979/2016
+ * Ethiopian Employment Income Tax brackets, Proclamation No. 979/2016.
+ * The settings form (modules/finance/payroll.php) may override them via the
+ * 'payroll_tax_brackets' setting; anything malformed falls back to these.
  *
  * Taxable Income Bracket (ETB)  | Tax Rate | Deduction (ETB)
  * 0 - 600                       | 0%       | 0
@@ -1920,7 +2204,7 @@ function payroll_run_create(string $start, string $end): int
  * 7,801 - 10,900                | 30%      | 955.00
  * Over 10,900                   | 35%      | 1,500.00
  */
-function payroll_get_tax_brackets(): array
+function payroll_default_tax_brackets(): array
 {
     return [
         ['min' => 0.0,       'max' => 600.0,    'rate' => 0.0,  'deduction' => 0.0,     'label' => '0 – 600 (0%)'],
@@ -1933,69 +2217,129 @@ function payroll_get_tax_brackets(): array
     ];
 }
 
+function payroll_get_tax_brackets(): array
+{
+    try {
+        $raw = setting_get('payroll_tax_brackets');
+    } catch (Throwable) {
+        $raw = null;
+    }
+    if ($raw !== null && trim($raw) !== '') {
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded) && $decoded !== []) {
+            $brackets = [];
+            $valid = true;
+            foreach ($decoded as $b) {
+                if (!is_array($b)
+                    || !isset($b['min'], $b['rate'], $b['deduction'])
+                    || !is_numeric($b['min']) || !is_numeric($b['rate']) || !is_numeric($b['deduction'])
+                    || (float)$b['min'] < 0
+                    || (float)$b['rate'] < 0 || (float)$b['rate'] > 100
+                    || (float)$b['deduction'] < 0
+                ) {
+                    $valid = false;
+                    break;
+                }
+                $max = $b['max'] ?? null;
+                if ($max === '' || $max === null) {
+                    $max = null;
+                } elseif (!is_numeric($max) || (float)$max <= (float)$b['min']) {
+                    $valid = false;
+                    break;
+                } else {
+                    $max = (float)$max;
+                }
+                $brackets[] = [
+                    'min' => (float)$b['min'],
+                    'max' => $max,
+                    'rate' => (float)$b['rate'],
+                    'deduction' => (float)$b['deduction'],
+                    'label' => isset($b['label']) && trim((string)$b['label']) !== ''
+                        ? (string)$b['label']
+                        : ((float)$b['min'] . ' – ' . ($max === null ? '∞' : (string)$max) . ' (' . (float)$b['rate'] . '%)'),
+                ];
+            }
+            if ($valid && $brackets !== []) {
+                usort($brackets, fn($a, $b) => $a['min'] <=> $b['min']);
+                return $brackets;
+            }
+        }
+    }
+    return payroll_default_tax_brackets();
+}
+
 function payroll_save_tax_brackets(array $brackets): void
 {
-    // Brackets are defined by proclamation 979/2016
     setting_set('payroll_tax_brackets', json_encode($brackets, JSON_UNESCAPED_UNICODE));
 }
 
 function payroll_calculate_tax(float $taxableGross): float
 {
-    if ($taxableGross <= 600.0) {
+    if ($taxableGross <= 0.0) {
         return 0.0;
     }
-    if ($taxableGross <= 1650.0) {
-        return max(0.0, round(($taxableGross * 0.10) - 60.0, 2));
+    $brackets = payroll_get_tax_brackets();
+    // First bracket whose ceiling covers the income; the open-ended top
+    // bracket (max = null) catches everything above it.
+    $selected = $brackets[count($brackets) - 1];
+    foreach ($brackets as $b) {
+        if ($b['max'] === null || $taxableGross <= $b['max']) {
+            $selected = $b;
+            break;
+        }
     }
-    if ($taxableGross <= 3200.0) {
-        return max(0.0, round(($taxableGross * 0.15) - 142.50, 2));
-    }
-    if ($taxableGross <= 5250.0) {
-        return max(0.0, round(($taxableGross * 0.20) - 302.50, 2));
-    }
-    if ($taxableGross <= 7800.0) {
-        return max(0.0, round(($taxableGross * 0.25) - 565.00, 2));
-    }
-    if ($taxableGross <= 10900.0) {
-        return max(0.0, round(($taxableGross * 0.30) - 955.00, 2));
-    }
-    return max(0.0, round(($taxableGross * 0.35) - 1500.00, 2));
+    return max(0.0, round($taxableGross * ($selected['rate'] / 100.0) - $selected['deduction'], 2));
 }
 
 /**
  * Calculates Pension strictly on base salary (or earned basic), NEVER on bonuses or allowances.
- * Employee: 7%, Employer: 11% (Pension Proclamation No. 715/2011).
+ * Rates come from the payroll settings form keys pension_employee_rate /
+ * pension_employer_rate (percent); defaults 7% / 11% (Proclamation 715/2011).
  */
 function payroll_calculate_pension(float $baseSalary, string $employmentType = 'permanent'): array
 {
-    if (in_array(strtolower(trim($employmentType)), ['permanent', 'ቋሚ', 'ቋሚ ሰራተኛ'])) {
-        $employeePension = round($baseSalary * 0.07, 2);
-        $employerPension = round($baseSalary * 0.11, 2);
-        return [
-            'employee' => $employeePension,
-            'employer' => $employerPension,
-        ];
+    if (!in_array(strtolower(trim($employmentType)), ['permanent', 'ቋሚ', 'ቋሚ ሰራተኛ'], true)) {
+        return ['employee' => 0.0, 'employer' => 0.0];
+    }
+    $empRate = 7.0;
+    $orgRate = 11.0;
+    try {
+        $savedEmp = setting_get('pension_employee_rate');
+        if ($savedEmp !== null && is_numeric($savedEmp) && (float)$savedEmp >= 0 && (float)$savedEmp <= 100) {
+            $empRate = (float)$savedEmp;
+        }
+        $savedOrg = setting_get('pension_employer_rate');
+        if ($savedOrg !== null && is_numeric($savedOrg) && (float)$savedOrg >= 0 && (float)$savedOrg <= 100) {
+            $orgRate = (float)$savedOrg;
+        }
+    } catch (Throwable) {
+        // Settings unavailable: statutory defaults above.
     }
     return [
-        'employee' => 0.0,
-        'employer' => 0.0,
+        'employee' => round($baseSalary * $empRate / 100.0, 2),
+        'employer' => round($baseSalary * $orgRate / 100.0, 2),
     ];
 }
 
 /**
- * Computes one employee's payslip values for a payroll run: absence
- * deduction, pension (Proclamation 715/2011: 7% employee / 11% employer,
- * on earned basic only, NEVER on bonuses), taxable gross (earned basic +
- * preserved allowances, less the tax-exempt employee pension) and income
- * tax (Proclamation 979/2016). Pure computation + reads; it never writes.
- * Shared by payroll_finalize() and payroll_generate_draft_slips() so a
- * draft preview shows exactly the numbers Finalize will produce.
+ * Computes one employee's payslip values for a payroll run: period +
+ * hire/termination proration of the basic salary, absence deduction,
+ * pension (on earned basic only, NEVER on bonuses), taxable gross (earned
+ * basic + preserved allowances, less the tax-exempt employee pension),
+ * income tax, and the staff-loan salary deduction (preview only here —
+ * repayments are written by payroll_finalize()). Pure computation + reads;
+ * it never writes. Shared by payroll_finalize() and
+ * payroll_generate_draft_slips() so a draft preview shows exactly the
+ * numbers Finalize will produce.
  */
 function payroll_build_slip_values(array $run, array $emp, int $runId): array
 {
     $baseSalary = (float) ($emp['base_salary'] ?? 0);
     $dailyRate = round($baseSalary / 30.0, 2);
     $empType = $emp['employment_type'] ?? 'permanent';
+    $periodStart = (string)$run['period_start'];
+    $periodEnd = (string)$run['period_end'];
+    $periodDays = (int)(new DateTimeImmutable($periodStart))->diff(new DateTimeImmutable($periodEnd))->days + 1;
 
     // Detailed attendance summary for the period
     $stmtAtt = db()->prepare(
@@ -2003,11 +2347,12 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
             SUM(status = 'present') AS present_cnt,
             SUM(status = 'half_day') AS half_cnt,
             SUM(status IN ('on_leave', 'leave')) AS leave_cnt,
-            SUM(status = 'absent') AS absent_cnt
+            SUM(status = 'absent') AS absent_cnt,
+            MAX(attendance_date) AS last_att
          FROM attendance
          WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?"
     );
-    $stmtAtt->execute([$emp['id'], $run['period_start'], $run['period_end']]);
+    $stmtAtt->execute([$emp['id'], $periodStart, $periodEnd]);
     $att = $stmtAtt->fetch();
 
     $presentCnt = (int)($att['present_cnt'] ?? 0);
@@ -2015,32 +2360,71 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
     $leaveCnt   = (int)($att['leave_cnt'] ?? 0);
     $absentCnt  = (int)($att['absent_cnt'] ?? 0);
 
-    // a) Unpaid Absence Deduction (absent + 0.5 for half_day, excluding paid leave)
+    // a) Prorated basic: full calendar month = full salary, shorter period
+    //    = period_days/30; hired/terminated mid-period scales by the
+    //    employed overlap. Unpaid absence then deducts at the daily rate.
+    $overlapDays = payroll_employed_overlap_days($emp, $periodStart, $periodEnd, $att['last_att'] ?? null);
+    $overlapFactor = $periodDays > 0 ? $overlapDays / $periodDays : 0.0;
+    $proratedBasic = round($baseSalary * payroll_period_factor($periodStart, $periodEnd) * $overlapFactor, 2);
     $unpaidAbsentDays = (float)$absentCnt + ((float)$halfCnt * 0.5);
     $absenceDeduction = round(($baseSalary / 30.0) * $unpaidAbsentDays, 2);
-    $earnedBasic = max(0.0, round($baseSalary - $absenceDeduction, 2));
+    $earnedBasic = max(0.0, round($proratedBasic - $absenceDeduction, 2));
 
-    // b) Pension (7% Employee, 11% Employer) strictly on earnedBasic, NEVER on bonuses
+    // b) Pension strictly on earnedBasic, NEVER on bonuses
     $pension = payroll_calculate_pension($earnedBasic, $empType);
     $pensionEmp = $pension['employee'];
     $pensionOrg = $pension['employer'];
 
     // c) Taxable Gross Income = earnedBasic + preserved allowances,
-    //    less the 7% employee pension (tax-exempt under Proclamation
+    //    less the employee pension (tax-exempt under Proclamation
     //    979/2016). Allowances added via the add-bonus flow survive
     //    Finalize (audit 2026-11-15: they were wiped).
-    $chkSlipEarly = db()->prepare("SELECT id, allowances FROM fin_payslips WHERE payroll_run_id = ? AND employee_id = ?");
+    $chkSlipEarly = db()->prepare("SELECT id, allowances, total_paid FROM fin_payslips WHERE payroll_run_id = ? AND employee_id = ?");
     $chkSlipEarly->execute([$runId, $emp['id']]);
     $existingSlip = $chkSlipEarly->fetch();
     $existingAllowances = $existingSlip ? (float)($existingSlip['allowances'] ?? 0) : 0.0;
+    $existingTotalPaid = $existingSlip ? (float)($existingSlip['total_paid'] ?? 0) : 0.0;
     $taxableGross = max(0.0, round($earnedBasic + $existingAllowances - $pensionEmp, 2));
 
-    // d) Ethiopian Income Tax Brackets (Proclamation 979/2016)
+    // d) Ethiopian Income Tax Brackets (Proclamation 979/2016 / settings)
     $taxAmount = payroll_calculate_tax($taxableGross);
 
-    // e) Net Pay
+    // e) Staff-loan salary deduction: sum of min(monthly_deduction,
+    //    remaining) over active loans, capped at net pay before the loan
+    //    deduction so a slip can never go negative. Allocations are in
+    //    loan-id order for payroll_finalize() to book as repayments.
     $grossPay = round($earnedBasic + $existingAllowances, 2);
-    $totalDeductions = round($taxAmount + $pensionEmp, 2);
+    $netBeforeLoan = max(0.0, round($grossPay - $taxAmount - $pensionEmp, 2));
+    $loanDeduction = 0.0;
+    $loanAllocations = [];
+    try {
+        $loanStmt = db()->prepare(
+            "SELECT id, monthly_deduction, remaining_amount FROM fin_staff_loans
+             WHERE employee_id = ? AND status = 'active'
+               AND remaining_amount > 0 AND monthly_deduction > 0
+             ORDER BY id"
+        );
+        $loanStmt->execute([$emp['id']]);
+        $capLeft = $netBeforeLoan;
+        foreach ($loanStmt->fetchAll() as $loan) {
+            if ($capLeft <= 0) {
+                break;
+            }
+            $amount = round(min((float)$loan['monthly_deduction'], (float)$loan['remaining_amount'], $capLeft), 2);
+            if ($amount > 0) {
+                $loanAllocations[] = ['loan_id' => (int)$loan['id'], 'amount' => $amount];
+                $loanDeduction = round($loanDeduction + $amount, 2);
+                $capLeft = round($capLeft - $amount, 2);
+            }
+        }
+    } catch (Throwable) {
+        // fin_staff_loans not migrated yet: no deduction, never crash payroll.
+        $loanDeduction = 0.0;
+        $loanAllocations = [];
+    }
+
+    // f) Net Pay
+    $totalDeductions = round($taxAmount + $pensionEmp + $loanDeduction, 2);
     $netPay = max(0.0, round($grossPay - $totalDeductions, 2));
     $daysWorked = $presentCnt + $leaveCnt + ($halfCnt * 0.5);
 
@@ -2053,8 +2437,11 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
         'tax_amount' => $taxAmount,
         'pension_employee' => $pensionEmp,
         'pension_employer' => $pensionOrg,
+        'loan_deduction' => $loanDeduction,
+        'loan_allocations' => $loanAllocations,
         'deductions' => $totalDeductions,
         'net_pay' => $netPay,
+        'total_paid' => $existingTotalPaid,
         'existing_slip_id' => $existingSlip ? (int)$existingSlip['id'] : null,
     ];
 }
@@ -2063,14 +2450,14 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
  * Creates provisional payslip rows when a draft run is created, so the
  * draft shows totals + the employee table (and bonuses can be added)
  * instead of an empty page. Finalize recomputes every value through the
- * same helper, so these rows are always a preview, never final.
+ * same helper, so these rows are always a preview, never final. Loan
+ * deductions show in the preview but no repayment is written here.
  */
 function payroll_generate_draft_slips(int $runId): void
 {
     $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
     if (!$run) return;
-    $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave') AND base_salary > 0")->fetchAll();
-    foreach ($employees as $emp) {
+    foreach (payroll_eligible_employees($run['period_start'], $run['period_end']) as $emp) {
         $v = payroll_build_slip_values($run, $emp, $runId);
         if ($v['existing_slip_id']) continue; // slip already exists (e.g. bonus added)
         db()->prepare(
@@ -2095,17 +2482,17 @@ function payroll_finalize(int $runId): void
     $today = date('Y-m-d');
     if ($run['period_end'] > $today) {
         throw new RuntimeException(
-            current_locale() === 'am' 
-                ? 'የደመወዝ ክፍያ ወቅቱ ገና አልተጠናቀቀም። ደመወዝ የሚሰላውና የሚከፈለው የወሩ የስራ ቀናት ሲጠናቀቁ ብቻ ነው።' 
+            current_locale() === 'am'
+                ? 'የደመወዝ ክፍያ ወቅቱ ገና አልተጠናቀቀም። ደመወዝ የሚሰላውና የሚከፈለው የወሩ የስራ ቀናት ሲጠናቀቁ ብቻ ነው።'
                 : 'Cannot finalize payroll for an ongoing or future pay period. Payroll is processed in arrears after the period ends.'
         );
     }
 
     if (!payroll_can_finalize($run['period_start'], $run['period_end'])) {
         throw new RuntimeException(
-            current_locale() === 'am' 
-                ? 'የሁሉም ንቁ ሰራተኞች የስራ መገኘት (attendance) ገና አልተጠናቀቀም።' 
-                : 'Not every active employee has attendance recorded for this period yet.'
+            current_locale() === 'am'
+                ? 'የሁሉም ሰራተኞች የስራ መገኘት (attendance) ገና አልተጠናቀቀም።'
+                : 'Attendance is not complete for every payable employee in this period yet.'
         );
     }
 
@@ -2115,12 +2502,49 @@ function payroll_finalize(int $runId): void
         $ownsTx = true;
     }
     try {
-        $employees = db()->query("SELECT * FROM employees WHERE status IN ('active', 'on_leave') AND base_salary > 0")->fetchAll();
+        // Claim the run first: only a draft can finalize, exactly once.
+        // This is also what makes the loan repayments below idempotent —
+        // a second finalize (double click / retry) throws here before
+        // writing anything.
+        $claim = db()->prepare(
+            "UPDATE fin_payroll_runs SET status = 'finalized', finalized_at = NOW()
+             WHERE id = ? AND status = 'draft'"
+        );
+        $claim->execute([$runId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException(
+                current_locale() === 'am'
+                    ? 'ይህ የደመወዝ ዙር ቀድሞ ተጠናቋል ወይም ረቂቅ (draft) አይደለም።'
+                    : 'This payroll run is already finalized or is not a draft.'
+            );
+        }
+
+        $employees = payroll_eligible_employees($run['period_start'], $run['period_end']);
+        $eligibleIds = array_map(fn($e) => (int)$e['id'], $employees);
+
+        // Drop provisional slips of employees no longer payable for the
+        // period (terminated before it, salary removed, ...). Draft slips
+        // cannot have payments (payroll_record_payment requires a
+        // finalized run), so no money record is lost.
+        if ($eligibleIds === []) {
+            db()->prepare("DELETE FROM fin_payslips WHERE payroll_run_id = ?")->execute([$runId]);
+        } else {
+            $placeholders = implode(',', array_fill(0, count($eligibleIds), '?'));
+            db()->prepare(
+                "DELETE FROM fin_payslips WHERE payroll_run_id = ? AND employee_id NOT IN ({$placeholders})"
+            )->execute(array_merge([$runId], $eligibleIds));
+        }
+
+        $createdBy = (function_exists('current_user') && current_user())
+            ? (int)current_user()['id']
+            : (int)($run['processed_by'] ?? 1);
+
         foreach ($employees as $emp) {
-            // Shared computation (tax 979/2016, pension 715/2011, absence
+            // Shared computation (proration, tax, pension, absence, loan
             // deduction, preserved allowances) — the same values a draft
             // preview shows, so Finalize never surprises the reviewer.
             $v = payroll_build_slip_values($run, $emp, $runId);
+            $remaining = max(0.0, round($v['net_pay'] - $v['total_paid'], 2));
 
             if ($v['existing_slip_id']) {
                 db()->prepare("
@@ -2134,7 +2558,7 @@ function payroll_finalize(int $runId): void
                     $v['base_salary'], $v['daily_rate'], $v['days_present'],
                     $v['gross_pay'], $v['allowances'], $v['tax_amount'],
                     $v['pension_employee'], $v['pension_employer'], $v['deductions'],
-                    $v['net_pay'], $v['net_pay'], $v['existing_slip_id']
+                    $v['net_pay'], $remaining, $v['existing_slip_id']
                 ]);
             } else {
                 db()->prepare(
@@ -2146,11 +2570,39 @@ function payroll_finalize(int $runId): void
                 )->execute([
                     $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
                     $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
-                    $v['deductions'], $v['net_pay'], $v['net_pay']
+                    $v['deductions'], $v['net_pay'], $remaining
                 ]);
             }
+
+            // Book the loan deduction as repayments (finalize only).
+            foreach ($v['loan_allocations'] as $alloc) {
+                $amount = (float)$alloc['amount'];
+                if ($amount <= 0) {
+                    continue;
+                }
+                $dec = db()->prepare(
+                    "UPDATE fin_staff_loans
+                     SET remaining_amount = remaining_amount - ?
+                     WHERE id = ? AND status = 'active' AND remaining_amount >= ?"
+                );
+                $dec->execute([$amount, $alloc['loan_id'], $amount]);
+                if ($dec->rowCount() !== 1) {
+                    throw new RuntimeException('Staff loan changed during payroll finalize; nothing was saved, please retry.');
+                }
+                db()->prepare(
+                    "INSERT INTO fin_staff_loan_repayments
+                        (loan_id, employee_id, amount, payment_date, repayment_source, notes, created_by, created_at)
+                     VALUES (?, ?, ?, ?, 'salary_deduction', ?, ?, NOW())"
+                )->execute([
+                    $alloc['loan_id'], $emp['id'], $amount, $run['period_end'],
+                    "Salary deduction, payroll run #{$runId}", $createdBy,
+                ]);
+                db()->prepare(
+                    "UPDATE fin_staff_loans SET status = 'fully_paid'
+                     WHERE id = ? AND remaining_amount <= 0.01"
+                )->execute([$alloc['loan_id']]);
+            }
         }
-        db()->prepare("UPDATE fin_payroll_runs SET status = 'finalized', finalized_at = NOW() WHERE id = ?")->execute([$runId]);
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();

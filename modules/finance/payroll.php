@@ -56,12 +56,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Preserve any non-tax/non-pension deductions (e.g., staff loan repayments)
             $otherDeductions = max(0.0, round((float)($ps['deductions'] ?? 0) - ((float)($ps['pension_employee'] ?? 0) + (float)($ps['tax_amount'] ?? 0)), 2));
 
-            // Extract earned basic before existing allowances
+            // Extract earned basic before existing allowances.
+            // A fully absent employee earned 0 basic — never fall back to
+            // the full base_salary, or absence would be paid in full.
             $prevAllowances = (float)($ps['allowances'] ?? 0);
-            $earnedBasic = (float)$ps['gross_pay'] - $prevAllowances;
-            if ($earnedBasic <= 0) {
-                $earnedBasic = (float)$ps['base_salary'];
-            }
+            $earnedBasic = max(0.0, round((float)$ps['gross_pay'] - $prevAllowances, 2));
 
             // Pension strictly on baseSalary / earnedBasic, NEVER on bonuses or allowances
             $pensionEmployee = (float)$ps['pension_employee'];
@@ -128,8 +127,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     foreach ($payslips as $ps) {
                         $otherDed = max(0.0, round((float)($ps['deductions'] ?? 0) - ((float)($ps['pension_employee'] ?? 0) + (float)($ps['tax_amount'] ?? 0)), 2));
                         $prevAllowances = (float)($ps['allowances'] ?? 0);
-                        $earnedBasic = (float)$ps['gross_pay'] - $prevAllowances;
-                        if ($earnedBasic <= 0) $earnedBasic = (float)$ps['base_salary'];
+                        // Fully absent = 0 earned basic; no base_salary fallback.
+                        $earnedBasic = max(0.0, round((float)$ps['gross_pay'] - $prevAllowances, 2));
 
                         $pensionEmp = (float)$ps['pension_employee'];
                         $taxableGross = max(0.0, $earnedBasic + $prevAllowances - $pensionEmp);
@@ -159,14 +158,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 if (($_GET['export'] ?? '') === 'csv' && isset($_GET['run_id'])) {
     require_once __DIR__ . '/../../includes/export.php';
+    // loan_deduction column arrives with the loan-deduction migration;
+    // only reference it in SQL once it actually exists.
+    $hasLoanDedCol = (bool) db()->query(
+        "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'fin_payslips' AND COLUMN_NAME = 'loan_deduction'"
+    )->fetchColumn();
+    $loanDedSql = $hasLoanDedCol ? "p.loan_deduction AS 'የብድር ተቀናሽ'," : '';
     $stmt = db()->prepare(
         "SELECT e.full_name AS 'የሰራተኛ ስም', e.employee_number AS 'መለያ ቁጥር',
                 p.base_salary AS 'መሰረታዊ ደመወዝ', p.daily_rate AS 'የቀን ተመን',
                 p.days_present AS 'የተገኙበት ቀን', p.gross_pay AS 'ጠቅላላ ገቢ (Gross)',
                 p.allowances AS 'ተጨማሪ ቦነስ/አበል',
                 p.pension_employee AS 'የጡረታ መዋጮ', p.tax_amount AS 'የስራ ግብር',
+                {$loanDedSql}
                 p.deductions AS 'ጠቅላላ ተቀናሽ', p.net_pay AS 'የተጣራ ደመወዝ (Net)',
-                p.total_paid AS 'የተከፈለ', (p.net_pay - p.total_paid) AS 'ቀሪ ሂሳብ'
+                p.total_paid AS 'የተከፈለ', GREATEST(p.net_pay - p.total_paid, 0) AS 'ቀሪ ሂሳብ'
          FROM fin_payslips p JOIN employees e ON e.id = p.employee_id WHERE p.payroll_run_id = ?"
     );
     $stmt->execute([(int) $_GET['run_id']]);
@@ -415,6 +422,9 @@ if ($selectedRunId > 0) {
             $totalAllowances= array_sum(array_column($payslips, 'allowances'));
             $totalPension   = array_sum(array_column($payslips, 'pension_employee'));
             $totalTax       = array_sum(array_column($payslips, 'tax_amount'));
+            // Loan deduction is already inside deductions/net; display only.
+            $hasLoanDed     = !empty($payslips) && array_key_exists('loan_deduction', $payslips[0]);
+            $totalLoanDed   = $hasLoanDed ? array_sum(array_column($payslips, 'loan_deduction')) : 0;
             $totalNet       = array_sum(array_column($payslips, 'net_pay'));
             $totalPaid      = array_sum(array_column($payslips, 'total_paid'));
             $totalRemaining = max(0, $totalNet - $totalPaid);
@@ -498,6 +508,12 @@ if ($selectedRunId > 0) {
                         <div style="font-size:11px;color:#c2185b"><?= current_locale() === 'am' ? 'የስራ ግብር (Tax)' : 'Tax' ?></div>
                         <div style="font-size:14px;font-weight:700;color:#c2185b"><?= number_format($totalTax, 2) ?> ETB</div>
                     </div>
+                    <?php if ($hasLoanDed && $totalLoanDed > 0): ?>
+                    <div style="background:var(--hover);padding:10px;border-radius:6px;border-left:3px solid #6d4c41">
+                        <div style="font-size:11px;color:#6d4c41"><?= current_locale() === 'am' ? 'የብድር ተቀናሽ' : 'Loan Deduction' ?></div>
+                        <div style="font-size:14px;font-weight:700;color:#6d4c41"><?= number_format($totalLoanDed, 2) ?> ETB</div>
+                    </div>
+                    <?php endif; ?>
                     <div style="background:var(--hover);padding:10px;border-radius:6px;border-left:3px solid var(--primary)">
                         <div style="font-size:11px;color:var(--primary)"><?= current_locale() === 'am' ? 'የተጣራ ደሞዝ (Net)' : 'Net Pay' ?></div>
                         <div style="font-size:14px;font-weight:700;color:var(--primary)"><?= number_format($totalNet, 2) ?> ETB</div>
@@ -553,6 +569,9 @@ if ($selectedRunId > 0) {
                                 <th style="text-align:right;color:#00897b"><?= current_locale() === 'am' ? 'ቦነስ/አበል' : 'Bonus' ?></th>
                                 <th style="text-align:right;color:#e65100"><?= current_locale() === 'am' ? "ጡረታ {$pensionEmployeeRate}%" : 'Pension' ?></th>
                                 <th style="text-align:right;color:#c2185b"><?= current_locale() === 'am' ? 'ስራ ግብር' : 'Tax' ?></th>
+                                <?php if ($hasLoanDed): ?>
+                                <th style="text-align:right;color:#6d4c41"><?= current_locale() === 'am' ? 'የብድር ተቀናሽ' : 'Loan Ded.' ?></th>
+                                <?php endif; ?>
                                 <th style="text-align:right;color:var(--primary)"><?= current_locale() === 'am' ? 'የተጣራ ደሞዝ' : 'Net' ?></th>
                                 <th style="text-align:right;color:#2e7d32"><?= current_locale() === 'am' ? 'የተከፈለ' : 'Paid' ?></th>
                                 <th style="text-align:right"><?= current_locale() === 'am' ? 'ቀሪ' : 'Remaining' ?></th>
@@ -574,7 +593,7 @@ if ($selectedRunId > 0) {
                                     </td>
                                     <td style="text-align:right"><?= number_format($p['base_salary'], 2) ?></td>
                                     <td style="text-align:center"><?= (int)$p['days_present'] ?> ቀ</td>
-                                    <td style="text-align:right"><strong><?= number_format($p['gross_pay'] > 0 ? $p['gross_pay'] : $p['base_salary'], 2) ?></strong></td>
+                                    <td style="text-align:right"><strong><?= number_format($p['gross_pay'], 2) ?></strong></td>
                                     <td style="text-align:right;color:#00897b">
                                         <?php if ((float)$p['allowances'] > 0): ?>
                                             <strong>+<?= number_format($p['allowances'], 2) ?></strong>
@@ -584,6 +603,9 @@ if ($selectedRunId > 0) {
                                     </td>
                                     <td style="text-align:right;color:#e65100"><?= number_format($p['pension_employee'], 2) ?></td>
                                     <td style="text-align:right;color:#c2185b"><?= number_format($p['tax_amount'], 2) ?></td>
+                                    <?php if ($hasLoanDed): ?>
+                                    <td style="text-align:right;color:#6d4c41"><?= (float)($p['loan_deduction'] ?? 0) > 0 ? number_format($p['loan_deduction'], 2) : '—' ?></td>
+                                    <?php endif; ?>
                                     <td style="text-align:right"><strong style="color:var(--primary)"><?= number_format($p['net_pay'], 2) ?> ETB</strong></td>
                                     <td style="text-align:right;color:#2e7d32;font-weight:600"><?= number_format($p['total_paid'], 2) ?></td>
                                     <td style="text-align:right">
