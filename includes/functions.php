@@ -760,8 +760,12 @@ function poultry_daily_egg_status(string $date): array
 
 function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $notes = ''): array
 {
-    $eggItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'EGG-TABLE-01' OR name LIKE '%ዕንቁላል%' OR name LIKE '%Egg%' LIMIT 1")->fetch();
-    $eggItemId = $eggItem ? (int)$eggItem['id'] : 2;
+    $eggItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'EGG-TABLE-01' OR name LIKE '%ዕንቁላል%' OR name LIKE '%Egg%' ORDER BY (sku = 'EGG-TABLE-01') DESC LIMIT 1")->fetch();
+    if (!$eggItem) {
+        // Never guess (old fallback credited eggs to item id 2 = Layer Mash).
+        throw new RuntimeException('Egg stock item (EGG-TABLE-01) is not configured. Run sql/020_fix_dec28_flow_bugs.sql first.');
+    }
+    $eggItemId = (int)$eggItem['id'];
     $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
 
     $ownsTx = false;
@@ -1164,6 +1168,35 @@ function finance_balance_by_method(): array
             'balance' => $balance,
         ];
     }
+
+    // Unlinked transactions of a type with NO account row must still count
+    // once in Total Money (Dec 28: 300 ETB cash expense vanished because no
+    // cash account existed). Types WITH an account already include their
+    // unlinked rows above (first account of the type), so no double-count.
+    $typesPresent = array_unique(array_column($result['_accounts'], 'type'));
+    $unlinkedByType = [
+        'bank'   => "payment_method NOT IN ('cash', 'telebirr', 'mobile')",
+        'mobile' => "payment_method IN ('telebirr', 'mobile')",
+        'cash'   => "payment_method = 'cash'",
+    ];
+    foreach ($unlinkedByType as $type => $methodFilter) {
+        if (in_array($type, $typesPresent, true)) {
+            continue;
+        }
+        $unlinked = db()->query(
+            "SELECT direction, COALESCE(SUM(amount),0) AS total
+             FROM fin_transactions WHERE bank_account_id IS NULL AND {$methodFilter}
+               AND category != 'opening_balance' GROUP BY direction"
+        )->fetchAll(PDO::FETCH_KEY_PAIR);
+        $net = (float)($unlinked['inflow'] ?? 0) - (float)($unlinked['outflow'] ?? 0);
+        if ($net !== 0.0) {
+            $result[$type] += $net;
+            $result['_accounts'][] = [
+                'id' => null, 'name' => ucfirst($type) . ' (unlinked)',
+                'type' => $type, 'balance' => $net,
+            ];
+        }
+    }
     return $result;
 }
 
@@ -1250,8 +1283,8 @@ function po_record_payment(int $poId, float $amount, string $paymentMethod, ?str
 function finance_cash_position(): array
 {
     $opening = (float) db()->query("SELECT COALESCE(SUM(opening_balance),0) FROM fin_bank_accounts")->fetchColumn();
-    $inflow = (float) db()->query("SELECT COALESCE(SUM(amount),0) FROM fin_transactions WHERE direction='inflow' AND category != 'internal_transfer'")->fetchColumn();
-    $outflow = (float) db()->query("SELECT COALESCE(SUM(amount),0) FROM fin_transactions WHERE direction='outflow' AND category != 'internal_transfer'")->fetchColumn();
+    $inflow = (float) db()->query("SELECT COALESCE(SUM(amount),0) FROM fin_transactions WHERE direction='inflow' AND category NOT IN ('internal_transfer', 'opening_balance')")->fetchColumn();
+    $outflow = (float) db()->query("SELECT COALESCE(SUM(amount),0) FROM fin_transactions WHERE direction='outflow' AND category NOT IN ('internal_transfer', 'opening_balance')")->fetchColumn();
     return ['opening' => $opening, 'inflow' => $inflow, 'outflow' => $outflow, 'balance' => $opening + $inflow - $outflow];
 }
 
@@ -1566,7 +1599,7 @@ function expense_approve(int $expenseId): void
             $desc .= " (ተቀባይ/አላማ: {$expense['recipient_name']})";
         }
 
-        $paymentMethod = 'bank';
+        $paymentMethod = 'cash'; // no account chosen = petty cash, not first bank account
         if ($bankAccountId) {
             $accType = db()->query("SELECT account_type FROM fin_bank_accounts WHERE id = {$bankAccountId}")->fetchColumn();
             if ($accType === 'cash') $paymentMethod = 'cash';
@@ -2931,7 +2964,9 @@ function dispatch_mark_failed(int $dispatchId): void
     }
 
     db()->prepare("UPDATE dist_dispatches SET status = 'failed', confirmed_at = NOW() WHERE id = ?")->execute([$dispatchId]);
-    db()->prepare("UPDATE dist_vehicles SET status = 'available' WHERE id = ?")->execute([$dispatch['vehicle_id']]);
+    if (!empty($dispatch['vehicle_id'])) {
+        db()->prepare("UPDATE dist_vehicles SET status = 'available' WHERE id = ?")->execute([$dispatch['vehicle_id']]);
+    }
 
     // Explicit stock-return entry — the whole dispatched quantity comes back.
     stock_receive((int) $dispatch['warehouse_id'], (int) $dispatch['stock_item_id'], (float) $dispatch['quantity_dispatched'], 'distribution_return');
@@ -5595,6 +5630,18 @@ function poultry_mortality_record(int $flockId, string $date, int $count, string
 }
 function feed_formula_create(array $data, array $ingredients): int
 {
+    $seenItems = [];
+    foreach ($ingredients as $ing) {
+        $itemId = (int)($ing['stock_item_id'] ?? 0);
+        if (isset($seenItems[$itemId])) {
+            throw new InvalidArgumentException('Duplicate ingredient in formula.');
+        }
+        $seenItems[$itemId] = true;
+        $sku = (string)db()->query("SELECT sku FROM wh_stock_items WHERE id = {$itemId}")->fetchColumn();
+        if (!str_starts_with($sku, 'RAW-')) {
+            throw new InvalidArgumentException('Formula ingredients must be raw ingredients (RAW-* items), not finished products.');
+        }
+    }
     $sum = 0.0;
     foreach ($ingredients as $ing) {
         $sum += (float)($ing['percentage'] ?? 0);
@@ -5681,6 +5728,7 @@ function feed_batch_produce(int $formulaId, float $producedKg, int $targetStockI
 
     try {
         $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
+        $feedWarehouseId = (int)(db()->query("SELECT id FROM wh_warehouses WHERE product_class = 'feed' ORDER BY id ASC LIMIT 1")->fetchColumn() ?: 1);
         $batchCode = 'FEED-B-' . date('Ymd') . '-' . rand(1000, 9999);
 
         $stmt = db()->prepare(
@@ -5701,8 +5749,8 @@ function feed_batch_produce(int $formulaId, float $producedKg, int $targetStockI
             $pct = (float)$ing['percentage'] / 100.0;
             $requiredQty = round($producedKg * $pct, 2);
 
-            // Deduct from warehouse FIFO batches
-            $issueRes = store_issue_stock(1, $itemId, $requiredQty, 'feed_production', 'feed_batch_ingredient', $batchId);
+            // Deduct from the Feed Store FIFO batches (was hardcoded warehouse 1 = Milk Cold Store)
+            $issueRes = store_issue_stock($feedWarehouseId, $itemId, $requiredQty, 'feed_production', 'feed_batch_ingredient', $batchId);
             $weightedCost = (float)$issueRes['weighted_unit_cost'];
             $lineCost = (float)$issueRes['total_cost'];
             $totalRawCost += $lineCost;
@@ -5712,8 +5760,8 @@ function feed_batch_produce(int $formulaId, float $producedKg, int $targetStockI
 
         $trueUnitCost = $producedKg > 0 ? round($totalRawCost / $producedKg, 4) : 0.0;
 
-        // Add the finished feed to warehouse batches with exact calculated unit cost
-        $receivedBatchId = stock_receive(1, $targetStockItemId, $producedKg, 'feed_production', null, $batchCode, $trueUnitCost);
+        // Add the finished feed to Feed Store batches with exact calculated unit cost
+        $receivedBatchId = stock_receive($feedWarehouseId, $targetStockItemId, $producedKg, 'feed_production', null, $batchCode, $trueUnitCost);
 
         // Update batch status to completed
         db()->prepare(

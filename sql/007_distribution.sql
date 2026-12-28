@@ -24,8 +24,8 @@ CREATE TABLE IF NOT EXISTS dist_vehicles (
 -- carrying several products can be logged as several dispatch rows.
 CREATE TABLE IF NOT EXISTS dist_dispatches (
     id INT AUTO_INCREMENT PRIMARY KEY,
-    vehicle_id INT NOT NULL,
-    driver_id INT NOT NULL,          -- employees.id (a Driver is an Employee)
+    vehicle_id INT NULL, -- optional: walk-in direct sale has no vehicle (sql/020)
+    driver_id INT NULL,          -- employees.id (a Driver is an Employee)
     destination_pos_location VARCHAR(150) NOT NULL,
     warehouse_id INT NOT NULL,
     stock_item_id INT NOT NULL,

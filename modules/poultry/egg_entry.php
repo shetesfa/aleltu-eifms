@@ -95,7 +95,7 @@ $flocks = db()->query(
 )->fetchAll();
 
 // Active Warehouses for transfer dropdown
-$warehouses = db()->query("SELECT id, name FROM wh_warehouses ORDER BY id ASC")->fetchAll();
+$warehouses = db()->query("SELECT id, name FROM wh_warehouses ORDER BY (name = 'Egg Store') DESC, id ASC")->fetchAll();
 
 // Date status and entries
 $eggStatus = poultry_daily_egg_status($selectedDate);

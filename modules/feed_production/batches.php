@@ -39,7 +39,7 @@ $formulas = db()->query("
 $targetItems = db()->query("
     SELECT id, sku, name, unit 
     FROM wh_stock_items 
-    WHERE partition_code = 'feed_nutrition' OR product_class = 'feed' OR sku LIKE 'FEED%'
+    WHERE sku LIKE 'FEED%'
     ORDER BY name ASC
 ")->fetchAll();
 

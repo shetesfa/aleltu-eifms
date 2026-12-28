@@ -130,8 +130,8 @@ $accountsWithBalance = [];
 $totalAllBanks = 0;
 
 foreach ($accounts as $acc) {
-    $inflow = (float) db()->query("SELECT COALESCE(SUM(amount), 0) FROM fin_transactions WHERE direction = 'inflow' AND bank_account_id = {$acc['id']}")->fetchColumn();
-    $outflow = (float) db()->query("SELECT COALESCE(SUM(amount), 0) FROM fin_transactions WHERE direction = 'outflow' AND bank_account_id = {$acc['id']}")->fetchColumn();
+    $inflow = (float) db()->query("SELECT COALESCE(SUM(amount), 0) FROM fin_transactions WHERE direction = 'inflow' AND category != 'opening_balance' AND bank_account_id = {$acc['id']}")->fetchColumn();
+    $outflow = (float) db()->query("SELECT COALESCE(SUM(amount), 0) FROM fin_transactions WHERE direction = 'outflow' AND category != 'opening_balance' AND bank_account_id = {$acc['id']}")->fetchColumn();
     
     // Live calculated balance
     $currentBalance = (float)$acc['opening_balance'] + $inflow - $outflow;

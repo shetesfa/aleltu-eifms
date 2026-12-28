@@ -66,7 +66,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException(current_locale() === 'am' ? "ያለዎት ክምችት {$avail} ብቻ ስለሆነ {$quantity} መላክ አይቻልም" : "Insufficient stock in warehouse.");
             }
 
-            dispatch_create(null, null, $destination, $warehouseId, $stockItemId, $quantity, $unitPrice,
+            $vehicleId = !empty($_POST['vehicle_id']) ? (int)$_POST['vehicle_id'] : null;
+            if ($vehicleId !== null) {
+                $vStmt = db()->prepare("SELECT id FROM dist_vehicles WHERE id = ?");
+                $vStmt->execute([$vehicleId]);
+                if (!$vStmt->fetch()) {
+                    throw new InvalidArgumentException(current_locale() === 'am' ? 'የተመረጠው ተሽከርካሪ አልተገኘም' : 'Selected vehicle not found.');
+                }
+            }
+            $driverName = trim($_POST['driver_name'] ?? '') ?: null;
+
+            dispatch_create($vehicleId, $driverName, $destination, $warehouseId, $stockItemId, $quantity, $unitPrice,
                 $deliveryType === 'gift_protocol' ? 'internal_use' : ($deliveryType === 'shop' ? 'shop_transfer' : 'direct_sale'),
                 $shopId);
 
@@ -107,6 +117,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 require_once __DIR__ . '/../../includes/header.php';
 
 $shops = db()->query("SELECT * FROM dist_shops ORDER BY shop_name")->fetchAll();
+$vehicles = db()->query("SELECT id, plate_number, vehicle_type FROM dist_vehicles WHERE status = 'available' ORDER BY plate_number")->fetchAll();
 
 $items = db()->query(
     "SELECT i.id, i.name, i.sku, i.unit, COALESCE(SUM(b.quantity_on_hand), 0) AS current_stock
@@ -231,6 +242,22 @@ $dispatches = db()->query(
             <div class="form-group" id="unitPriceBox">
                 <label><?= current_locale() === 'am' ? 'የአንዱ መሸጫ ዋጋ በብር (Unit Price) *' : 'Unit Price (ETB) *' ?></label>
                 <input type="number" step="0.01" min="0" name="unit_price" id="dispUnitPrice" required placeholder="ለምሳሌ፡ 75.00">
+            </div>
+        </div>
+
+        <div class="form-row">
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'ተሽከርካሪ (አማራጭ — ለቀጥታ ሽያጭ ባዶ ይተው)' : 'Vehicle (optional — leave empty for walk-in sale)' ?></label>
+                <select name="vehicle_id" style="width:100%">
+                    <option value="">— <?= current_locale() === 'am' ? 'ተሽከርካሪ የለም / ቀጥታ ሽያጭ' : 'No vehicle / walk-in' ?> —</option>
+                    <?php foreach ($vehicles as $v): ?>
+                        <option value="<?= (int)$v['id'] ?>"><?= h($v['plate_number']) ?><?= $v['vehicle_type'] ? ' (' . h($v['vehicle_type']) . ')' : '' ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'የአሽከርካሪ ስም (አማራጭ)' : 'Driver Name (optional)' ?></label>
+                <input type="text" name="driver_name" placeholder="<?= current_locale() === 'am' ? 'ለምሳሌ፡ አቶ ተስፋዬ' : 'e.g. Ato Tesfaye' ?>">
             </div>
         </div>
 

@@ -156,7 +156,10 @@ CREATE TABLE IF NOT EXISTS fin_cheques (
     INDEX idx_cheque_num (cheque_number)
 ) ENGINE=InnoDB;
 
-INSERT INTO fin_bank_accounts (bank_name, account_name, account_number, opening_balance) VALUES
-('Oromia Bank', 'Aleltu Farm Company - Main Account', '1000200030004000', 500000.00);
+-- Guarded + zero balance (was unconditional 500,000: re-running duplicated
+-- the account and seeded fake money). Real balances entered by owner in UI.
+INSERT INTO fin_bank_accounts (bank_name, account_type, account_name, account_number, opening_balance, current_balance)
+SELECT 'Oromia Bank', 'bank', 'Aleltu Farm Company - Main Account', '1000200030004000', 0, 0
+WHERE NOT EXISTS (SELECT 1 FROM fin_bank_accounts WHERE account_number = '1000200030004000');
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -61,6 +61,7 @@ $formulas = db()->query("
 $stockItems = db()->query("
     SELECT id, sku, name, unit, partition_code
     FROM wh_stock_items
+    WHERE sku LIKE 'RAW-%'
     ORDER BY name ASC
 ")->fetchAll();
 

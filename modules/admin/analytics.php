@@ -135,7 +135,7 @@ $colsFor = ['dairy' => 5, 'poultry' => 5, 'fish' => 5, 'feed_production' => 4, '
                     <?php if ($u === 'feed_production' || $u === 'veterinary'): ?>
                         <dt><?= h(an_t('cost')) ?></dt><dd><?= an_money($r['expenses']) ?></dd>
                         <?php if ($u === 'feed_production'): ?>
-                            <dt><?= h(an_t('production')) ?></dt><dd><?= an_num($acc->total('feed_production', 'feed_harvest_kg'), 1) ?> kg</dd>
+                            <dt><?= h(an_t('production')) ?></dt><dd><?= an_num($acc->total('feed_production', 'feed_produced_kg'), 1) ?> kg</dd>
                         <?php else: ?>
                             <dt><?= h(an_t('medicine_usage')) ?></dt><dd><?= an_money((int)$acc->total('veterinary', 'medicine_value')) ?></dd>
                         <?php endif; ?>
@@ -202,7 +202,7 @@ $colsFor = ['dairy' => 5, 'poultry' => 5, 'fish' => 5, 'feed_production' => 4, '
                                 <td class="num"><?= an_pct($i > 0 ? $p / $i * 100 : null) ?></td>
                                 <td class="num"><?= $cellProd($u, $g) ?></td>
                             <?php elseif ($u === 'feed_production'): ?>
-                                <td class="num"><?= an_num($g('feed_harvest_kg'), 1) ?> kg</td>
+                                <td class="num"><?= an_num($g('feed_produced_kg'), 1) ?> kg</td>
                                 <td class="num"><?= an_num($monthSum($mk, 'feed_issued_qty'), 1) ?><br><small><?= an_money((int)$monthSum($mk, 'feed_issued_value')) ?></small></td>
                                 <td class="num"><?= an_money((int)$g('expenses')) ?></td>
                                 <td class="num">—</td>
@@ -239,7 +239,7 @@ $colsFor = ['dairy' => 5, 'poultry' => 5, 'fish' => 5, 'feed_production' => 4, '
                                     <?php else: ?><br><small>🐄 <?= an_num($snap['cows_active']) ?> (<?= an_num($snap['cows_sick']) ?> <?= current_locale() === 'am' ? 'የታመሙ' : 'sick' ?>)</small><?php endif; ?></td>
                             <?php elseif ($u === 'feed_production'):
                                 $issQ = 0; $issV = 0; foreach (AN_ALL_BUCKET_UNITS as $bu) { $issQ += $acc->total($bu, 'feed_issued_qty'); $issV += (int)$acc->total($bu, 'feed_issued_value'); } ?>
-                                <td class="num"><?= an_num($g('feed_harvest_kg'), 1) ?> kg</td>
+                                <td class="num"><?= an_num($g('feed_produced_kg'), 1) ?> kg</td>
                                 <td class="num"><?= an_num($issQ, 1) ?><br><small><?= an_money($issV) ?></small></td>
                                 <td class="num"><?= an_money($r['expenses']) ?></td>
                                 <td class="num"><?= an_num($snap['feed_qty'], 1) ?><br><small><?= an_money((int)$snap['feed_cents']) ?></small>
@@ -282,7 +282,7 @@ $colsFor = ['dairy' => 5, 'poultry' => 5, 'fish' => 5, 'feed_production' => 4, '
                     'dairy' => an_num($acc->total('dairy', 'milk_l'), 1) . ' L',
                     'poultry' => an_num($acc->total('poultry', 'eggs_total')) . ' ' . (current_locale() === 'am' ? 'እንቁላል' : 'eggs'),
                     'fish' => an_num($acc->total('fish', 'fish_harvest_kg'), 1) . ' kg',
-                    'feed_production' => an_num($acc->total('feed_production', 'feed_harvest_kg'), 1) . ' kg',
+                    'feed_production' => an_num($acc->total('feed_production', 'feed_produced_kg'), 1) . ' kg',
                     default => '—',
                 }; ?>
                 <tr>
