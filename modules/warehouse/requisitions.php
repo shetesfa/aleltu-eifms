@@ -7,6 +7,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
         if (isset($_POST['create_requisition'])) {
+            if (!has_role(['general_manager', 'super_admin'])) {
+                throw new RuntimeException('Only GM or Super Admin can raise a request on behalf of a department.');
+            }
             $deptId = (int) $_POST['department_id'];
             $itemId = (int) $_POST['stock_item_id'];
             $qty = (float) $_POST['requested_quantity'];
@@ -24,6 +27,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $warehouseId = resolve_warehouse_for_item((int) $req['stock_item_id']);
             dept_material_request_fulfill($reqId, $warehouseId, current_user()['id']);
             flash(current_locale() === 'am' ? '✓ የዕቃ ጥያቄው በተሳካ ሁኔታ ተስተናግዷል።' : 'Requisition processed successfully.');
+        } elseif (isset($_POST['cancel_return_requisition'])) {
+            $reqId = (int) $_POST['requisition_id'];
+            dept_material_request_cancel_return($reqId, current_user()['id'], trim($_POST['cancel_reason'] ?? ''));
+            flash(current_locale() === 'am' ? '✓ መላኪያው ተሰርዞ ዕቃው ወደ መጋዘን ተመልሷል።' : 'Dispatch cancelled and stock returned to the store.');
         } elseif (isset($_POST['reject_requisition'])) {
             $reqId = (int) $_POST['requisition_id'];
             $rejStmt = db()->prepare("UPDATE dept_material_requests SET status = 'rejected' WHERE id = ? AND status = 'pending'");
@@ -59,7 +66,7 @@ $items = db()->query("SELECT id, name, sku, unit FROM wh_stock_items ORDER BY na
 
 $pendingCount = 0;
 foreach ($requisitions as $r) {
-    if ($r['status'] === 'pending' || $r['status'] === 'partially_issued') {
+    if (in_array($r['status'], ['pending', 'partially_issued', 'shortage_purchase_raised'], true)) {
         $pendingCount++;
     }
 }
@@ -83,7 +90,7 @@ foreach ($requisitions as $r) {
     </div>
 </div>
 
-<?php if (has_role('general_manager')): ?>
+<?php if (has_role(['general_manager', 'super_admin'])): ?>
 <div class="card" style="max-width:640px;margin-bottom:20px">
     <h3><?= h(t('reqs.raise_on_behalf', 'Raise Request on Behalf of a Department')) ?></h3>
     <form method="post"><?= csrf_field() ?>
@@ -136,9 +143,10 @@ foreach ($requisitions as $r) {
             <tbody>
             <?php foreach ($requisitions as $r):
                 $whId = resolve_warehouse_for_item((int) $r['stock_item_id']);
-                $avail = stock_current($whId, (int) $r['stock_item_id']);
+                $avail = stock_available_for_issue($whId, (int) $r['stock_item_id']);
                 $reqQty = (float) $r['requested_quantity'];
-                $shortageCalc = max(0, $reqQty - $avail);
+                $remainingQty = max(0.0, $reqQty - (float)$r['issued_quantity']);
+                $shortageCalc = max(0, $remainingQty - $avail);
 
                 $statusLabels = [
                     'pending' => ['label' => (current_locale()==='am'?'ክምችት ማረጋገጫ ይጠብቃል':'Pending Stock Check'), 'cls' => 'dry'],
@@ -148,9 +156,11 @@ foreach ($requisitions as $r) {
                     'shortage_purchase_raised' => ['label' => (current_locale()==='am'?'⚠️ ለግዢ ወደ ፋይናንስ የተላከ':'⚠️ Sent to Finance for Purchase'), 'cls' => 'sold'],
                     'completed' => ['label' => (current_locale()==='am'?'✓ የተጠናቀቀ':'✓ Completed'), 'cls' => 'milking'],
                     'rejected' => ['label' => (current_locale()==='am'?'ውድቅ የተደረገ':'Rejected'), 'cls' => 'sold'],
+                    'cancelled' => ['label' => (current_locale()==='am'?'ተሰርዞ ተመልሷል':'Cancelled / Returned'), 'cls' => 'sold'],
                 ];
                 $st = $statusLabels[$r['status']] ?? ['label' => $r['status'], 'cls' => 'badge'];
-                $canProcess = in_array($r['status'], ['pending', 'partially_issued'], true);
+                $canProcess = in_array($r['status'], ['pending', 'partially_issued'], true)
+                    || ($r['status'] === 'shortage_purchase_raised' && $avail > 0 && $remainingQty > 0);
                 $displayName = $r['custom_item_name'] ?: $r['item_name'];
             ?>
                 <tr>
@@ -171,9 +181,9 @@ foreach ($requisitions as $r) {
                     </td>
                     <td>
                         <?php if ($canProcess): ?>
-                            <?= $shortageCalc > 0 ? '<strong style="color:#b3261e">'.number_format($shortageCalc, 1).' '.$r['unit'].'</strong>' : '<span class="text-muted">0</span>' ?>
+                            <?= $shortageCalc > 0 ? '<strong style="color:#b3261e">'.number_format($shortageCalc, 1).' '.h($r['unit']).'</strong>' : '<span class="text-muted">0</span>' ?>
                         <?php else: ?>
-                            <?= (float)$r['shortage_quantity'] > 0 ? '<strong style="color:#b3261e">'.number_format($r['shortage_quantity'], 1).' '.$r['unit'].'</strong>' : '<span class="text-muted">0</span>' ?>
+                            <?= (float)$r['shortage_quantity'] > 0 ? '<strong style="color:#b3261e">'.number_format($r['shortage_quantity'], 1).' '.h($r['unit']).'</strong>' : '<span class="text-muted">0</span>' ?>
                         <?php endif; ?>
                     </td>
                     <td>
@@ -188,9 +198,9 @@ foreach ($requisitions as $r) {
                                 <?= csrf_field() ?>
                                 <input type="hidden" name="fulfill_requisition" value="1">
                                 <input type="hidden" name="requisition_id" value="<?= (int) $r['id'] ?>">
-                                <?php if ($avail >= $reqQty): ?>
+                                <?php if ($avail >= $remainingQty): ?>
                                     <button class="btn" type="submit" style="padding:5px 12px;font-size:12px;background:#2e7d32;border-color:#2e7d32;white-space:nowrap">
-                                        ✓ <?= current_locale()==='am'?'ክምችት አስረክብ':'Issue Stock' ?> (<?= number_format($reqQty, 1) ?>)
+                                        ✓ <?= current_locale()==='am'?'ክምችት አስረክብ':'Issue Stock' ?> (<?= number_format($remainingQty, 1) ?>)
                                     </button>
                                 <?php elseif ($avail > 0): ?>
                                     <button class="btn" type="submit" style="padding:5px 12px;font-size:12px;background:#e65100;border-color:#e65100;white-space:nowrap">
@@ -212,8 +222,14 @@ foreach ($requisitions as $r) {
                             <?php endif; ?>
                         <?php elseif ($r['status'] === 'completed' || $r['received_confirmed_at']): ?>
                             <span style="color:#2e7d32;font-size:12px;font-weight:600">✓ <?= current_locale()==='am'?'ተጠናቋል':'Closed' ?></span>
-                        <?php elseif ($r['status'] === 'sent_to_department'): ?>
+                        <?php elseif (in_array($r['status'], ['sent_to_department', 'fulfilled'], true) && !$r['received_confirmed_at']): ?>
                             <span class="text-muted" style="font-size:12px">⏳ <?= current_locale()==='am'?'የክፍሉን ርክክብ ይጠብቃል':'Waiting for dept receipt' ?></span>
+                            <form method="post" style="margin-top:4px" onsubmit="return confirm('<?= current_locale()==='am'?'መላኪያውን ሰርዘህ ዕቃውን ወደ መጋዘን መመለስ ይፈልጋሉ?':'Cancel this dispatch and return the stock to the store?' ?>');">
+                                <?= csrf_field() ?>
+                                <input type="hidden" name="cancel_return_requisition" value="1">
+                                <input type="hidden" name="requisition_id" value="<?= (int) $r['id'] ?>">
+                                <button class="btn danger" type="submit" style="padding:3px 10px;font-size:11px">↩ <?= current_locale()==='am'?'ሰርዝና መልስ':'Cancel & Return' ?></button>
+                            </form>
                         <?php elseif ($r['status'] === 'shortage_purchase_raised'): ?>
                             <span class="text-muted" style="font-size:12px">🛒 <?= current_locale()==='am'?'በፋይናንስ ግዢ ሂደት ላይ':'In Finance Purchase' ?></span>
                         <?php else: ?>

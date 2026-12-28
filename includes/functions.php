@@ -9,6 +9,14 @@ date_default_timezone_set('Africa/Addis_Ababa');
 
 function h(?string $s): string { return htmlspecialchars($s ?? '', ENT_QUOTES, 'UTF-8'); }
 function e(?string $s): string { return htmlspecialchars($s ?? '', ENT_QUOTES, 'UTF-8'); }
+// Prefix spreadsheet-formula cells so CSV exports cannot execute as formulas.
+function csv_safe_cell(mixed $v): mixed
+{
+    if (is_string($v) && $v !== '' && preg_match('/^[\s]*[=+\-@\t\r]/', $v)) {
+        return "'" . $v;
+    }
+    return $v;
+}
 function flash(string $msg, string $type = 'success'): void { $_SESSION['flash'][] = ['msg' => $msg, 'type' => $type]; }
 function get_flashes(): array { $f = $_SESSION['flash'] ?? []; unset($_SESSION['flash']); return $f; }
 
@@ -235,18 +243,35 @@ function cow_record_calving(?int $breedingRecordId, int $damId, string $calvingD
 
 function milking_record_yield(int $sessionId, int $cowId, float $liters, string $observation = ''): void
 {
-    $cow = db()->query("SELECT * FROM dairy_cows WHERE id = " . (int) $cowId)->fetch();
-    if (!$cow || !cow_is_active($cow)) {
-        throw new RuntimeException("Cow {$cow['tag_number']} is {$cow['lifecycle_status']} and cannot be milked (BR-D01).");
+    if ($liters <= 0) {
+        throw new InvalidArgumentException('Milk yield must be greater than zero.');
     }
-
-    $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
-    $stmt = db()->prepare(
-        "INSERT INTO dairy_milk_yield_entries (milking_session_id, cow_id, yield_liters, observation, flagged_abnormal, recorded_by)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE yield_liters = VALUES(yield_liters), observation = VALUES(observation), flagged_abnormal = VALUES(flagged_abnormal)"
-    );
-    $stmt->execute([$sessionId, $cowId, $liters, $observation ?: null, $observation ? 1 : 0, $userId]);
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
+    try {
+        $sess = db()->prepare("SELECT id, closed_at FROM dairy_milking_sessions WHERE id = ? FOR UPDATE");
+        $sess->execute([$sessionId]);
+        $session = $sess->fetch();
+        if (!$session) throw new RuntimeException('Milking session not found.');
+        if (!empty($session['closed_at'])) {
+            throw new RuntimeException('This milking session is already closed; yields can no longer be recorded or changed.');
+        }
+        $cow = db()->query("SELECT * FROM dairy_cows WHERE id = " . (int) $cowId)->fetch();
+        if (!$cow || !cow_is_active($cow)) {
+            throw new RuntimeException("Cow " . ($cow['tag_number'] ?? $cowId) . " is " . ($cow['lifecycle_status'] ?? 'unknown') . " and cannot be milked (BR-D01).");
+        }
+        $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+        $stmt = db()->prepare(
+            "INSERT INTO dairy_milk_yield_entries (milking_session_id, cow_id, yield_liters, observation, flagged_abnormal, recorded_by)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE yield_liters = VALUES(yield_liters), observation = VALUES(observation), flagged_abnormal = VALUES(flagged_abnormal)"
+        );
+        $stmt->execute([$sessionId, $cowId, $liters, $observation ?: null, $observation ? 1 : 0, $userId]);
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) db()->rollBack();
+        throw $e;
+    }
     log_activity('dairy', 'create', 'dairy_milk_yield_entries', $cowId, "Milk yield {$liters}L recorded");
 }
 
@@ -265,6 +290,13 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
     if ($calfLiters < 0 || $otherLiters < 0) {
         throw new InvalidArgumentException('Milk allocations cannot be negative.');
     }
+    // Raw milk is always the MILK-RAW catalog item in its resolved (milk) store;
+    // never a guessed item id / warehouse passed by the caller.
+    $rawMilkItemId = (int)(db()->query("SELECT id FROM wh_stock_items WHERE sku = 'MILK-RAW' LIMIT 1")->fetchColumn() ?: 0);
+    if (!$rawMilkItemId) {
+        throw new RuntimeException('Raw milk stock item (MILK-RAW) is not configured.');
+    }
+    $warehouseId = resolve_warehouse_for_item($rawMilkItemId);
     db()->beginTransaction();
     try {
     $sessionStmt = db()->prepare("SELECT * FROM dairy_milking_sessions WHERE id = ? FOR UPDATE");
@@ -275,7 +307,7 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
     $existing->execute([$sessionId]);
     if ($existing->fetchColumn()) {
         db()->commit();
-        return;
+        return; // idempotent re-close (including net-zero closes)
     }
     if (!empty($session['closed_at'])) {
         throw new RuntimeException('This historic session is already closed without a linked transfer. Use the approved reconciliation process; do not repost stock.');
@@ -283,43 +315,31 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
     $grossTotal = milking_session_total($sessionId);
     $sessionType = $session['session_type'] ?? 'milking';
     $sessionDate = $session['session_date'] ?? date('Y-m-d');
-
-    // Master Prompt 5.4: Net warehouse milk = Gross milk production - Calf milk consumption - Other
-    $netTransfer = max(0.0, $grossTotal - $calfLiters - $otherLiters);
-
-    if (($calfLiters + $otherLiters) > $grossTotal) {
+    if (($calfLiters + $otherLiters) > $grossTotal + 0.0001) {
         throw new InvalidArgumentException('Calf and other allocations cannot exceed gross milk yield.');
     }
-    // Record calf and other allocations on the session
+    $netTransfer = max(0.0, $grossTotal - $calfLiters - $otherLiters);
+    $userId = (function_exists('current_user') && current_user()) ? (int) current_user()['id'] : (int)$session['recorded_by'];
+
     db()->prepare("UPDATE dairy_milking_sessions SET closed_at = NOW(), calf_liters = ?, other_liters = ?, notes = ? WHERE id = ?")
         ->execute([$calfLiters, $otherLiters, $notes ?: null, $sessionId]);
 
     if ($netTransfer > 0) {
-        // Farm milk is created by this session. It enters the shared ledger once.
-        $rawMilkItemId = $milkItemId ?: 1;
         $stockBatchId = stock_receive($warehouseId, $rawMilkItemId, $netTransfer, 'dairy', null, 'milking_session_' . $sessionId, 0.0);
-        $userId = (function_exists('current_user') && current_user()) ? (int) current_user()['id'] : (int)$session['recorded_by'];
         db()->prepare("INSERT INTO dairy_milk_transfers (milking_session_id, warehouse_id, stock_item_id, quantity_liters, stock_batch_id, transferred_by) VALUES (?, ?, ?, ?, ?, ?)")
             ->execute([$sessionId, $warehouseId, $rawMilkItemId, $netTransfer, $stockBatchId, $userId]);
-
-        // Record store receiving tracking entry as 'stored' (stock_receive already posted above; avoids 2x double-count on confirmation)
-        $dispatchCode = 'MILK-' . $sessionId . '-' . date('Ymd') . '-' . random_int(1000, 9999);
+        $dispatchCode = 'MILK-' . $sessionId . '-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
         $desc = "Daily Milking ({$sessionType} session, {$sessionDate}): Gross {$grossTotal}L, Calf Consumed {$calfLiters}L, Net to Store {$netTransfer}L";
-        $stmt = db()->prepare(
+        db()->prepare(
             "INSERT INTO wh_store_receiving
              (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, received_quantity, status, sent_by, received_by, received_at)
              VALUES (?, 'dairy', ?, ?, ?, ?, ?, 'stored', ?, ?, NOW())"
-        );
-        $stmt->execute([
-            $dispatchCode,
-            $desc,
-            $warehouseId,
-            $rawMilkItemId,
-            $netTransfer,
-            $netTransfer,
-            $userId,
-            $userId
-        ]);
+        )->execute([$dispatchCode, $desc, $warehouseId, $rawMilkItemId, $netTransfer, $netTransfer, $userId, $userId]);
+    } else {
+        // Net-zero close still records the transfer row (qty 0, no batch) so a
+        // second close is a harmless no-op instead of an error / repost risk.
+        db()->prepare("INSERT INTO dairy_milk_transfers (milking_session_id, warehouse_id, stock_item_id, quantity_liters, stock_batch_id, transferred_by) VALUES (?, ?, ?, 0, NULL, ?)")
+            ->execute([$sessionId, $warehouseId, $rawMilkItemId, $userId]);
     }
 
     if ($netTransfer > 0) {
@@ -336,8 +356,6 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
     }
 }
 
-// Morning + evening totals for one calendar day (used by the milking
-// calendar view so both sessions are visible together, not one at a time).
 function milking_day_totals(string $date): array
 {
     $rows = db()->prepare(
@@ -409,10 +427,12 @@ function milking_month_marked_days(int $year, int $month): array
 
 function warehouse_sync_item_total(int $stockItemId): void
 {
+    // No quantity_on_hand > 0 filter: negative/zero batches must net into the
+    // item total, otherwise the catalog total overstates physical stock.
     db()->prepare("
         UPDATE wh_stock_items
         SET quantity_on_hand = COALESCE((
-            SELECT SUM(quantity_on_hand) FROM wh_stock_batches WHERE stock_item_id = ? AND quantity_on_hand > 0
+            SELECT SUM(quantity_on_hand) FROM wh_stock_batches WHERE stock_item_id = ?
         ), 0)
         WHERE id = ?
     ")->execute([$stockItemId, $stockItemId]);
@@ -420,15 +440,32 @@ function warehouse_sync_item_total(int $stockItemId): void
 
 function stock_current(int $warehouseId, int $stockItemId): float
 {
-    $stmt = db()->prepare("SELECT COALESCE(SUM(quantity_on_hand), 0) FROM wh_stock_batches WHERE warehouse_id = ? AND stock_item_id = ? AND quantity_on_hand > 0");
+    $stmt = db()->prepare("SELECT COALESCE(SUM(quantity_on_hand), 0) FROM wh_stock_batches WHERE warehouse_id = ? AND stock_item_id = ?");
     $stmt->execute([$warehouseId, $stockItemId]);
     return (float) $stmt->fetchColumn();
 }
 
-function stock_receive(int $warehouseId, int $stockItemId, float $quantity, string $sourceType, ?string $expiryDate = null, string $batchSource = 'internal', float $unitCost = 0.0): int
+// Quantity that a normal FIFO issue may actually take: positive batches only,
+// expired batches excluded unless $allowExpired (adjustment write-off).
+function stock_available_for_issue(int $warehouseId, int $stockItemId, bool $allowExpired = false): float
 {
-    if ($quantity <= 0) {
-        throw new InvalidArgumentException('Receipt quantity must be positive.');
+    $sql = "SELECT COALESCE(SUM(quantity_on_hand), 0) FROM wh_stock_batches
+            WHERE warehouse_id = ? AND stock_item_id = ? AND quantity_on_hand > 0";
+    if (!$allowExpired) {
+        $sql .= " AND (expiry_date IS NULL OR expiry_date >= CURDATE())";
+    }
+    $stmt = db()->prepare($sql);
+    $stmt->execute([$warehouseId, $stockItemId]);
+    return (float) $stmt->fetchColumn();
+}
+
+function stock_receive(int $warehouseId, int $stockItemId, float $quantity, string $sourceType, ?string $expiryDate = null, string $batchSource = 'internal', float $unitCost = 0.0, ?string $movementType = null, ?string $referenceType = null, ?int $referenceId = null, ?string $notes = null): int
+{
+    if ($quantity < 0.01) {
+        throw new InvalidArgumentException('Receipt quantity must be at least 0.01.');
+    }
+    if ($unitCost < 0) {
+        throw new InvalidArgumentException('Unit cost cannot be negative.');
     }
     $ownsTx = false;
     if (!db()->inTransaction()) {
@@ -437,9 +474,8 @@ function stock_receive(int $warehouseId, int $stockItemId, float $quantity, stri
     }
     try {
         $partitionCode = db()->query("SELECT partition_code FROM wh_stock_items WHERE id = " . (int)$stockItemId)->fetchColumn() ?: 'finished_products';
-        $batchNo = 'BAT-' . strtoupper(substr($partitionCode, 0, 3)) . '-' . date('Ymd') . '-' . rand(100, 999);
+        $batchNo = 'BAT-' . strtoupper(substr($partitionCode, 0, 3)) . '-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(4)));
 
-        // Insert new batch with tracked unit_cost
         $stmt = db()->prepare(
             "INSERT INTO wh_stock_batches (warehouse_id, partition_code, stock_item_id, batch_number, quantity_on_hand, unit_cost, received_date, expiry_date, source)
              VALUES (?, ?, ?, ?, ?, ?, CURDATE(), ?, ?)"
@@ -447,7 +483,7 @@ function stock_receive(int $warehouseId, int $stockItemId, float $quantity, stri
         $stmt->execute([$warehouseId, $partitionCode, $stockItemId, $batchNo, $quantity, (float)$unitCost, $expiryDate, $batchSource]);
         $batchId = (int) db()->lastInsertId();
 
-        $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
+        $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
         $stmt = db()->prepare(
             "INSERT INTO wh_stock_receipts (warehouse_id, stock_item_id, stock_batch_id, quantity, source_type, received_by, received_at)
              VALUES (?, ?, ?, ?, ?, ?, NOW())"
@@ -455,22 +491,24 @@ function stock_receive(int $warehouseId, int $stockItemId, float $quantity, stri
         $stmt->execute([$warehouseId, $stockItemId, $batchId, $quantity, $sourceType, $userId]);
         $receiptId = (int) db()->lastInsertId();
 
-        // Log receive movement into wh_stock_movements
         $movStmt = db()->prepare(
             "INSERT INTO wh_stock_movements (stock_item_id, warehouse_id, stock_batch_id, movement_type, quantity, unit_cost, reference_type, reference_id, notes, created_by, created_at)
-             VALUES (?, ?, ?, 'receive', ?, ?, 'wh_stock_receipts', ?, ?, ?, NOW())"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
         );
         $movStmt->execute([
-            $stockItemId, $warehouseId, $batchId, $quantity, $unitCost > 0 ? $unitCost : null,
-            $receiptId, "Received {$quantity} from {$sourceType}", $userId
+            $stockItemId, $warehouseId, $batchId, $movementType ?: 'receive', $quantity, $unitCost,
+            $referenceType ?: 'wh_stock_receipts', $referenceId ?: $receiptId,
+            $notes ?: "Received {$quantity} from {$sourceType}", $userId
         ]);
 
-        // Sync wh_stock_items total
         warehouse_sync_item_total($stockItemId);
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
         }
+        // Replenishment resets the low-stock latch (best effort: a notification
+        // problem must never fail a completed receipt).
+        try { check_minimum_stock($warehouseId, $stockItemId); } catch (Throwable) {}
         log_activity('warehouse', 'create', 'wh_stock_receipts', $batchId, "Received {$quantity} @ unit_cost {$unitCost} ETB into warehouse {$warehouseId} partition {$partitionCode}");
         return $batchId;
     } catch (Throwable $e) {
@@ -481,12 +519,7 @@ function stock_receive(int $warehouseId, int $stockItemId, float $quantity, stri
     }
 }
 
-/**
- * Single robust FIFO stock issue method.
- * Locks candidate batches, deducts stock, calculates weighted-average cost,
- * inserts a movement record, and syncs wh_stock_items.quantity_on_hand.
- */
-function store_issue_stock(int $warehouseId, int $stockItemId, float $quantity, string $destinationType, ?string $referenceType = null, ?int $referenceId = null): array
+function store_issue_stock(int $warehouseId, int $stockItemId, float $quantity, string $destinationType, ?string $referenceType = null, ?int $referenceId = null, bool $allowExpired = false, ?string $movementType = null, ?string $notes = null): array
 {
     if ($quantity <= 0) {
         throw new InvalidArgumentException('Issue quantity must be greater than zero.');
@@ -498,11 +531,13 @@ function store_issue_stock(int $warehouseId, int $stockItemId, float $quantity, 
         $ownsTx = true;
     }
     try {
-        // Lock candidate FIFO batches (sorted by received date / expiry)
+        // Lock candidate FIFO batches (FEFO). Expired batches are not issuable
+        // in normal flow; only an approved adjustment write-off may take them.
+        $expiryClause = $allowExpired ? '' : 'AND (expiry_date IS NULL OR expiry_date >= CURDATE())';
         $stmt = db()->prepare(
             "SELECT id, quantity_on_hand, COALESCE(unit_cost, 0.0) AS unit_cost
              FROM wh_stock_batches
-             WHERE stock_item_id = ? AND warehouse_id = ? AND quantity_on_hand > 0
+             WHERE stock_item_id = ? AND warehouse_id = ? AND quantity_on_hand > 0 {$expiryClause}
              ORDER BY (expiry_date IS NULL), expiry_date ASC, received_date ASC, id ASC
              FOR UPDATE"
         );
@@ -514,14 +549,13 @@ function store_issue_stock(int $warehouseId, int $stockItemId, float $quantity, 
             $available += (float) $b['quantity_on_hand'];
         }
 
-        if ($available < $quantity) {
+        if ($available < $quantity - 0.0001) {
             throw new RuntimeException("Cannot issue {$quantity}; only {$available} available in warehouse {$warehouseId} (BR-W02).");
         }
 
         $remaining = $quantity;
         $totalCostConsumed = 0.0;
-        $lastBatchId = null;
-
+        $takes = []; // [batch_id, qty, unit_cost] per batch touched
         foreach ($batches as $b) {
             if ($remaining <= 0.00001) break;
             $batchQty = (float) $b['quantity_on_hand'];
@@ -531,45 +565,53 @@ function store_issue_stock(int $warehouseId, int $stockItemId, float $quantity, 
             db()->prepare("UPDATE wh_stock_batches SET quantity_on_hand = quantity_on_hand - ? WHERE id = ?")
                 ->execute([$take, $b['id']]);
 
+            $takes[] = [(int)$b['id'], $take, $batchCost];
             $totalCostConsumed += ($take * $batchCost);
             $remaining -= $take;
-            $lastBatchId = (int) $b['id'];
         }
 
         $weightedUnitCost = $quantity > 0 ? round($totalCostConsumed / $quantity, 4) : 0.0;
-        $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
+        $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+        $lastBatchId = $takes ? $takes[count($takes) - 1][0] : null;
 
-        // Legacy issue log
+        // Issue log carries the true weighted cost so department costing never
+        // has to guess from whichever batch happened to be touched last.
         $issueStmt = db()->prepare(
-            "INSERT INTO wh_stock_issues (warehouse_id, stock_item_id, stock_batch_id, quantity, destination_type, issued_by, issued_at)
-             VALUES (?, ?, ?, ?, ?, ?, NOW())"
+            "INSERT INTO wh_stock_issues (warehouse_id, stock_item_id, stock_batch_id, quantity, destination_type, issued_by, issued_at, unit_cost, total_cost)
+             VALUES (?, ?, ?, ?, ?, ?, NOW(), ?, ?)"
         );
-        $issueStmt->execute([$warehouseId, $stockItemId, $lastBatchId, $quantity, $destinationType, $userId]);
+        $issueStmt->execute([$warehouseId, $stockItemId, $lastBatchId, $quantity, $destinationType, $userId, $weightedUnitCost, round($totalCostConsumed, 2)]);
         $issueId = (int) db()->lastInsertId();
 
-        // Unified stock movements ledger
+        // One movement per batch touched, each at that batch's own cost.
+        $movementIds = [];
         $movStmt = db()->prepare(
             "INSERT INTO wh_stock_movements (stock_item_id, warehouse_id, stock_batch_id, movement_type, quantity, unit_cost, reference_type, reference_id, notes, created_by, created_at)
-             VALUES (?, ?, ?, 'issue', ?, ?, ?, ?, ?, ?, NOW())"
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
         );
-        $movStmt->execute([
-            $stockItemId, $warehouseId, $lastBatchId, -$quantity, $weightedUnitCost,
-            $referenceType ?: 'store_issue', $referenceId ?: $issueId,
-            "Issued {$quantity} to {$destinationType}", $userId
-        ]);
+        foreach ($takes as [$batchId, $take, $batchCost]) {
+            $movStmt->execute([
+                $stockItemId, $warehouseId, $batchId, $movementType ?: 'issue', -$take, $batchCost,
+                $referenceType ?: 'store_issue', $referenceId ?: $issueId,
+                $notes ?: "Issued {$quantity} to {$destinationType}", $userId
+            ]);
+            $movementIds[] = (int) db()->lastInsertId();
+        }
 
-        // Keep wh_stock_items.quantity_on_hand in sync
         warehouse_sync_item_total($stockItemId);
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
         }
 
-        check_minimum_stock($warehouseId, $stockItemId);
+        try { check_minimum_stock($warehouseId, $stockItemId); } catch (Throwable) {}
         log_activity('warehouse', 'create', 'wh_stock_issues', $issueId, "Issued {$quantity} from warehouse {$warehouseId} (@ {$weightedUnitCost} ETB)");
 
         return [
             'issue_id' => $issueId,
+            'movement_id' => $movementIds ? $movementIds[0] : null,
+            'movement_ids' => $movementIds,
+            'batch_ids' => array_column($takes, 0),
             'weighted_unit_cost' => $weightedUnitCost,
             'total_cost' => round($totalCostConsumed, 2),
             'quantity' => $quantity,
@@ -582,7 +624,6 @@ function store_issue_stock(int $warehouseId, int $stockItemId, float $quantity, 
     }
 }
 
-// Global alias for compatibility
 function stock_issue(int $warehouseId, int $stockItemId, float $quantity, string $destinationType): void
 {
     store_issue_stock($warehouseId, $stockItemId, $quantity, $destinationType);
@@ -760,12 +801,14 @@ function poultry_daily_egg_status(string $date): array
 
 function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $notes = ''): array
 {
-    $eggItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'EGG-TABLE-01' OR name LIKE '%ዕንቁላል%' OR name LIKE '%Egg%' ORDER BY (sku = 'EGG-TABLE-01') DESC LIMIT 1")->fetch();
+    $eggItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'EGG-TABLE-01' LIMIT 1")->fetch();
     if (!$eggItem) {
         // Never guess (old fallback credited eggs to item id 2 = Layer Mash).
         throw new RuntimeException('Egg stock item (EGG-TABLE-01) is not configured. Run sql/020_fix_dec28_flow_bugs.sql first.');
     }
     $eggItemId = (int)$eggItem['id'];
+    // Server-resolved Egg Store; any warehouse posted by the caller is ignored.
+    $warehouseId = resolve_warehouse_for_item($eggItemId);
     $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
 
     $ownsTx = false;
@@ -800,7 +843,7 @@ function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $
         stock_receive($warehouseId, $eggItemId, (float)$pendingWhole, 'poultry', null, 'egg_daily_transfer_' . str_replace('-', '', $date), 0.0);
 
         // 2. Insert store receiving tracking entry
-        $dispatchCode = 'EGG-DAY-' . date('Ymd', strtotime($date)) . '-' . random_int(100, 999);
+        $dispatchCode = 'EGG-DAY-' . date('Ymd', strtotime($date)) . '-' . strtoupper(bin2hex(random_bytes(3)));
         $desc = "Daily Eggs Transfer ({$date}): {$pendingWhole} whole eggs across {$roundsCount} rounds" . ($notes ? " - {$notes}" : "");
         $stmt = db()->prepare(
             "INSERT INTO wh_store_receiving
@@ -818,9 +861,12 @@ function poultry_daily_egg_transfer(string $date, int $warehouseId = 1, string $
             $userId
         ]);
 
-        // 3. Mark collections for this date as transferred
-        db()->prepare("UPDATE poultry_egg_collections SET transferred_at = NOW() WHERE collection_date = ? AND transferred_at IS NULL")
-            ->execute([$date]);
+        // 3. Mark ONLY the locked collection rows as transferred (a round
+        // recorded concurrently after the lock must stay pending).
+        $lockedIds = array_map(fn($r) => (int)$r['id'], $pendingRows);
+        $in = implode(',', array_fill(0, count($lockedIds), '?'));
+        db()->prepare("UPDATE poultry_egg_collections SET transferred_at = NOW() WHERE id IN ({$in}) AND transferred_at IS NULL")
+            ->execute($lockedIds);
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
@@ -1428,18 +1474,22 @@ function finance_payables_summary(): array
 function finance_inventory_value(): array
 {
     $total = (float) db()->query(
-        "SELECT COALESCE(SUM(b.quantity_on_hand * b.unit_cost), 0)
-         FROM wh_stock_batches b
-         WHERE b.quantity_on_hand > 0"
+        "SELECT COALESCE(SUM(b.quantity_on_hand * COALESCE(b.unit_cost, 0)), 0)
+         FROM wh_stock_batches b"
     )->fetchColumn();
 
+    // avg_cost is the true weighted average (total value / qty), and
+    // unpriced_qty flags stock carried at zero cost so valuation gaps show.
     $byItem = db()->query(
         "SELECT i.name, i.unit, i.partition_code,
                 COALESCE(SUM(b.quantity_on_hand),0) AS qty,
-                COALESCE(AVG(NULLIF(b.unit_cost,0)),0) AS avg_cost,
-                COALESCE(SUM(b.quantity_on_hand * b.unit_cost),0) AS total_value
+                COALESCE(SUM(b.quantity_on_hand * COALESCE(b.unit_cost,0)),0) AS total_value,
+                CASE WHEN COALESCE(SUM(b.quantity_on_hand),0) > 0
+                     THEN COALESCE(SUM(b.quantity_on_hand * COALESCE(b.unit_cost,0)),0) / SUM(b.quantity_on_hand)
+                     ELSE 0 END AS avg_cost,
+                COALESCE(SUM(CASE WHEN COALESCE(b.unit_cost,0) = 0 AND b.quantity_on_hand > 0 THEN b.quantity_on_hand ELSE 0 END),0) AS unpriced_qty
          FROM wh_stock_items i
-         LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.quantity_on_hand > 0
+         LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id
          GROUP BY i.id, i.name, i.unit, i.partition_code
          HAVING qty > 0
          ORDER BY total_value DESC"
@@ -1448,10 +1498,6 @@ function finance_inventory_value(): array
     return ['total_inventory_value' => $total, 'by_item' => $byItem];
 }
 
-/**
- * Returns operational cost breakdown for a department unit_tag over a date range.
- * Combines: approved expenses + stock issues (valued at unit_cost) + payroll payments.
- */
 function finance_dept_costs(string $unitTag, string $dateFrom, string $dateTo): array
 {
     // 1. Approved expenses for this unit
@@ -1491,11 +1537,16 @@ function finance_dept_costs(string $unitTag, string $dateFrom, string $dateTo): 
     //    business_unit / unit_tag (see dept_material_request_fulfill() and
     //    feed_distribution_request_fulfill()), so it matches $unitTag
     //    directly — no remapping needed.
+    // Valued at the weighted FIFO cost recorded on the issue itself
+    // (store_issue_stock writes unit_cost/total_cost from the per-batch
+    // movements); legacy rows without it fall back to their batch cost.
     $issueStmt = db()->prepare(
         "SELECT i.name AS item_name, i.unit,
                 COALESCE(SUM(iss.quantity),0) AS qty_issued,
-                COALESCE(AVG(NULLIF(b.unit_cost,0)),0) AS unit_cost,
-                COALESCE(SUM(iss.quantity * COALESCE(b.unit_cost,0)),0) AS consumption_value
+                CASE WHEN COALESCE(SUM(iss.quantity),0) > 0
+                     THEN COALESCE(SUM(COALESCE(iss.total_cost, iss.quantity * COALESCE(b.unit_cost,0))),0) / SUM(iss.quantity)
+                     ELSE 0 END AS unit_cost,
+                COALESCE(SUM(COALESCE(iss.total_cost, iss.quantity * COALESCE(b.unit_cost,0))),0) AS consumption_value
          FROM wh_stock_issues iss
          JOIN wh_stock_items i ON i.id = iss.stock_item_id
          LEFT JOIN wh_stock_batches b ON b.id = iss.stock_batch_id
@@ -1698,40 +1749,76 @@ function purchase_order_approve(int $poId): void
 // Goods receipt: receives PO goods physically into warehouse, creates batch, movement & syncs total
 function purchase_order_receive(int $poId, int $warehouseId): void
 {
-    $po = db()->query("SELECT * FROM fin_purchase_orders WHERE id = " . (int) $poId)->fetch();
-    if (!$po || !in_array($po['status'], ['approved', 'sent', 'pending_receipt'], true)) {
-        throw new RuntimeException('Purchase order must be approved before receiving goods.');
-    }
-
     $ownsTx = false;
     if (!db()->inTransaction()) {
         db()->beginTransaction();
         $ownsTx = true;
     }
     try {
+        // Claim first inside the transaction: lock the PO, re-check status,
+        // then a guarded status update. A double-click / second receiver can
+        // never receive the same PO twice.
+        $poStmt = db()->prepare("SELECT * FROM fin_purchase_orders WHERE id = ? FOR UPDATE");
+        $poStmt->execute([$poId]);
+        $po = $poStmt->fetch();
+        if (!$po || !in_array($po['status'], ['approved', 'sent', 'pending_receipt'], true)) {
+            throw new RuntimeException('Purchase order must be approved (and not already received) before receiving goods.');
+        }
+        $claim = db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ? AND status IN ('approved', 'sent', 'pending_receipt')");
+        $claim->execute([$poId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException('Purchase order was already received.');
+        }
+
         $stockItemId = (int) $po['stock_item_id'];
         $qty = (float) $po['quantity'];
         $unitCost = (float) $po['unit_price'];
         if ($unitCost <= 0 && $qty > 0 && !empty($po['total_amount'])) {
             $unitCost = round((float)$po['total_amount'] / $qty, 4);
         }
-        $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
+        $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+        $warehouseId = resolve_warehouse_for_item($stockItemId);
 
-        // 1. Physically receive into wh_stock_batches via stock_receive (which also writes wh_stock_movements & calls warehouse_sync_item_total)
-        $batchId = stock_receive($warehouseId, $stockItemId, $qty, 'purchase', null, 'po_receipt', $unitCost);
+        stock_receive($warehouseId, $stockItemId, $qty, 'purchase', null, 'po_receipt', $unitCost,
+            'receive', 'fin_purchase_orders', $poId, "PO #{$poId} goods receipt");
 
-        // 2. Mark PO as received
-        db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ?")->execute([$poId]);
+        // Close only the exact PO receiving row(s) — never a LIKE match that
+        // could also hit PO#12 when receiving PO#1.
+        db()->prepare("UPDATE wh_store_receiving SET status = 'stored', received_quantity = ?, received_by = ?, received_at = NOW() WHERE source_reference IN (?, ?) AND status = 'pending_receipt'")
+            ->execute([$qty, $userId, "PO#{$poId}", "PO #{$poId}"]);
 
-        // 3. Mark any pending wh_store_receiving records as stored
-        db()->prepare("UPDATE wh_store_receiving SET status = 'stored', received_quantity = ?, received_by = ?, received_at = NOW() WHERE source_reference LIKE ? AND status = 'pending_receipt'")
-            ->execute([$qty, $userId, "%PO#{$poId}%"]);
-
-        // 4. If linked to an original Department Material Request, update it
+        // Department-linked PO: physically issue to the department, capped at
+        // what the department still needs (mirror of store_confirm_receipt
+        // send_to_dept). Any excess stays in the store.
         if (!empty($po['material_request_id'])) {
             $matReqId = (int)$po['material_request_id'];
-            db()->prepare("UPDATE dept_material_requests SET issued_quantity = issued_quantity + ?, status = 'sent_to_department' WHERE id = ?")
-                ->execute([$qty, $matReqId]);
+            $mrStmt = db()->prepare(
+                "SELECT mr.*, d.name AS dept_name, d.business_unit AS dept_unit_tag, i.name AS item_name
+                 FROM dept_material_requests mr
+                 JOIN departments d ON d.id = mr.department_id
+                 JOIN wh_stock_items i ON i.id = mr.stock_item_id
+                 WHERE mr.id = ? FOR UPDATE"
+            );
+            $mrStmt->execute([$matReqId]);
+            $matReq = $mrStmt->fetch();
+            if ($matReq) {
+                $remaining = max(0.0, (float)$matReq['requested_quantity'] - (float)$matReq['issued_quantity']);
+                $sendQty = min($qty, $remaining);
+                if ($sendQty > 0) {
+                    $deptUnitTag = $matReq['dept_unit_tag'] ?: 'general_overhead';
+                    $issueRes = store_issue_stock($warehouseId, $stockItemId, $sendQty, $deptUnitTag, 'dept_material_requests', $matReqId);
+                    $newIssued = (float)$matReq['issued_quantity'] + $sendQty;
+                    $newTotal = (float)($matReq['total_cost'] ?? 0) + (float)$issueRes['total_cost'];
+                    $newShortage = max(0.0, (float)$matReq['requested_quantity'] - $newIssued);
+                    $newStatus = $newShortage <= 0.0001 ? 'sent_to_department' : 'partially_issued';
+                    db()->prepare("UPDATE dept_material_requests SET issued_quantity = ?, shortage_quantity = ?, status = ?, unit_cost = ?, total_cost = ? WHERE id = ?")
+                        ->execute([$newIssued, $newShortage, $newStatus, $newIssued > 0 ? round($newTotal / $newIssued, 4) : 0, $newTotal, $matReqId]);
+                    $deptUrl = in_array($deptUnitTag, ['dairy', 'poultry', 'fish'], true)
+                        ? BASE_URL . "/modules/{$deptUnitTag}/material_request.php"
+                        : BASE_URL . '/modules/warehouse/requisitions.php';
+                    notify_targeted($deptUnitTag, "መጋዘን {$sendQty} {$matReq['item_name']} ለክፍልዎ ልኳል። እባክዎ ርክክቡን ያረጋግጡ።", 'high', null, null, (int)$matReq['department_id'], $deptUrl);
+                }
+            }
         }
 
         if ($ownsTx && db()->inTransaction()) {
@@ -2172,6 +2259,9 @@ function fish_record_water_quality(int $pondId, array $data): void
 
 function fish_log_feeding(int $fishStockId, float $quantityKg, string $feedType, ?string $feedDate = null): bool
 {
+    if ($quantityKg <= 0) {
+        throw new InvalidArgumentException('Feed quantity must be greater than zero.');
+    }
     $stockStmt = db()->prepare("SELECT * FROM fish_stocks WHERE id = ?");
     $stockStmt->execute([$fishStockId]);
     $stock = $stockStmt->fetch();
@@ -2181,42 +2271,38 @@ function fish_log_feeding(int $fishStockId, float $quantityKg, string $feedType,
         ? ($feedDate . ' ' . date('H:i:s'))
         : date('Y-m-d H:i:s');
 
+    // Strict item: never guess an id. Missing config or insufficient stock
+    // fails the whole entry — no phantom feeding log without a deduction.
+    $feedItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'FEED-FISH-01' LIMIT 1")->fetch();
+    if (!$feedItem) {
+        throw new RuntimeException('Fish feed stock item (FEED-FISH-01) is not configured.');
+    }
+    $feedItemId = (int)$feedItem['id'];
+    $warehouseId = resolve_warehouse_for_item($feedItemId);
+
     $ownsTx = false;
     if (!db()->inTransaction()) {
         db()->beginTransaction();
         $ownsTx = true;
     }
-    $stockDeducted = false;
     try {
+        store_issue_stock($warehouseId, $feedItemId, $quantityKg, 'fish', 'fish_feeding', $fishStockId);
         $stmt = db()->prepare(
             "INSERT INTO fish_feeding_logs (fish_stock_id, scheduled_at, completed_at, quantity_kg, feed_type, status)
              VALUES (?, ?, ?, ?, ?, 'completed')"
         );
         $stmt->execute([$fishStockId, $feedTimestamp, $feedTimestamp, $quantityKg, $feedType ?: null]);
-
-        // Fish feed stock item ID 6 (FEED-FISH-01)
-        $feedItem = db()->query("SELECT id FROM wh_stock_items WHERE sku = 'FEED-FISH-01' OR (product_class = 'feed' AND name LIKE '%ዓሳ%') LIMIT 1")->fetch();
-        $feedItemId = $feedItem ? (int)$feedItem['id'] : 6;
-        
-        // Deduct feed from warehouse; log warning if warehouse stock is insufficient
-        try {
-            store_issue_stock(1, $feedItemId, $quantityKg, 'fish', 'fish_feeding', $fishStockId);
-            $stockDeducted = true;
-        } catch (Throwable $e) {
-            log_activity('fish', 'warning', 'fish_feeding_logs', $fishStockId, "Fed {$quantityKg}kg {$feedType} — warehouse deduction skipped: " . $e->getMessage());
-        }
-
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
         }
-        log_activity('fish', 'create', 'fish_feeding_logs', $fishStockId, "Fed {$quantityKg}kg {$feedType}");
-        return $stockDeducted;
     } catch (Throwable $e) {
         if ($ownsTx && db()->inTransaction()) {
             db()->rollBack();
         }
         throw $e;
     }
+    log_activity('fish', 'create', 'fish_feeding_logs', $fishStockId, "Fed {$quantityKg}kg {$feedType}");
+    return true;
 }
 
 function fish_calculate_fcr(int $fishStockId): float
@@ -2306,11 +2392,19 @@ function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $i
     if ($quantityKg <= 0) {
         throw new InvalidArgumentException(current_locale() === 'am' ? 'የምርት መጠን ከ 0 በላይ መሆን አለበት።' : 'Harvest quantity must be greater than zero.');
     }
-    $itemChk = db()->prepare("SELECT id, name FROM wh_stock_items WHERE id = ? LIMIT 1");
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || $date > date('Y-m-d')) {
+        throw new InvalidArgumentException(current_locale() === 'am' ? 'የምርት ቀን ዛሬ ወይም ከዛሬ በፊት መሆን አለበት።' : 'Harvest date must be today or earlier.');
+    }
+    $itemChk = db()->prepare("SELECT id, name, sku, product_class, department_scope FROM wh_stock_items WHERE id = ? LIMIT 1");
     $itemChk->execute([$stockItemId]);
     $stockItem = $itemChk->fetch();
-    if (!$stockItem) {
-        throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የዓሣ ክምችት ዕቃ አልተመረጠም።' : 'Valid fish stock item is required.');
+    $isFishItem = $stockItem && (
+        $stockItem['sku'] === 'FISH-TILAPIA'
+        || $stockItem['product_class'] === 'fish'
+        || ($stockItem['product_class'] === 'general' && ($stockItem['department_scope'] ?? '') === 'fish')
+    );
+    if (!$isFishItem) {
+        throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የዓሣ ክምችት ዕቃ አልተመረጠም።' : 'Valid fish stock item (FISH-TILAPIA) is required.');
     }
 
     $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
@@ -2323,13 +2417,22 @@ function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $i
         $stock->execute([$fishStockId]);
         $stock = $stock->fetch();
         if (!$stock) throw new RuntimeException('Fish stock not found.');
-
+        if (($stock['status'] ?? '') !== 'active') {
+            throw new RuntimeException(current_locale() === 'am' ? 'ይህ የዓሣ ክምችት ንቁ አይደለም፤ ምርት መሰብሰብ አይቻልም።' : 'This fish stock is not active; harvest is not allowed.');
+        }
+        $sampleStmt = db()->prepare("SELECT COUNT(*) FROM fish_growth_samples WHERE fish_stock_id = ?");
+        $sampleStmt->execute([$fishStockId]);
+        if ((int)$sampleStmt->fetchColumn() === 0) {
+            throw new RuntimeException(current_locale() === 'am'
+                ? 'ከምርት በፊት የእድገት ናሙና (growth sample) መመዝገብ አለበት።'
+                : 'Record a growth sample first: harvest cannot be checked without an estimated biomass.');
+        }
         $biomass = fish_estimated_biomass_kg($stock);
-        // Allow up to 25% tolerance above estimated biomass for unrecorded natural growth
-        $maxAllowed = $biomass > 0 ? round($biomass * 1.25, 2) : 0;
-        if ($biomass > 0 && $quantityKg > $maxAllowed) {
+        // Cap: 125% of estimated biomass minus what was already harvested.
+        $maxAllowed = round($biomass * 1.25 - (float)($stock['cumulative_harvested_kg'] ?? 0), 2);
+        if ($quantityKg > $maxAllowed) {
             $errAm = "የተሰበሰበው ምርት ({$quantityKg} ኪ.ግ) በኩሬው ውስጥ ካለው የተገመተ የዓሣ ክብደት ({$biomass} ኪ.ግ + 25% ተለዋዋጭነት) በላይ ነው። እባክዎ መጠኑን ያስተካክሉ ወይም አዲስ የእድገት ናሙና ይመዝግቡ።";
-            $errEn = "Harvest of {$quantityKg}kg exceeds estimated live biomass of {$biomass}kg (max allowed with tolerance: {$maxAllowed}kg).";
+            $errEn = "Harvest of {$quantityKg}kg exceeds the remaining allowed quantity of {$maxAllowed}kg (estimated biomass {$biomass}kg + 25% tolerance, minus already harvested).";
             throw new RuntimeException(current_locale() === 'am' ? $errAm : $errEn);
         }
 
@@ -2353,7 +2456,7 @@ function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $i
         stock_receive($warehouseId, $stockItemId, $quantityKg, 'fish', null, 'fish_harvest_' . $fishStockId, 0.0);
 
         // Record tracking entry in wh_store_receiving as 'stored' (matching dairy & poultry)
-        $dispatchCode = 'FISH-' . $fishStockId . '-' . date('Ymd', strtotime($date)) . '-' . random_int(100, 999);
+        $dispatchCode = 'FISH-' . $fishStockId . '-' . date('Ymd', strtotime($date)) . '-' . strtoupper(bin2hex(random_bytes(3)));
         $desc = "Fish Harvest ({$type}, {$date}): {$quantityKg}kg {$stock['species']}";
         db()->prepare(
             "INSERT INTO wh_store_receiving
@@ -2415,7 +2518,7 @@ function feed_resolve_stock_item_for_crop(string $cropType): int
         return (int) $id;
     }
 
-    $sku = 'CROP-' . strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $cropType), 0, 5)) . '-' . rand(100, 999);
+    $sku = 'CROP-' . strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $cropType), 0, 5)) . '-' . strtoupper(bin2hex(random_bytes(3)));
     db()->prepare("INSERT INTO wh_stock_items (sku, name, product_class, unit, is_perishable) VALUES (?, ?, 'feed', 'KG', 0)")
         ->execute([$sku, $cropType]);
     return (int) db()->lastInsertId();
@@ -2431,29 +2534,27 @@ function feed_resolve_stock_item_for_crop(string $cropType): int
 // the same batch again, silently double-counting feed stock.
 function feed_harvest(int $plantingRecordId, string $harvestDate, float $yieldKg): void
 {
+    if ($yieldKg <= 0) {
+        throw new InvalidArgumentException('Harvest yield must be greater than zero.');
+    }
     db()->beginTransaction();
     try {
+        $claim = db()->prepare("UPDATE feed_planting_records SET status = 'harvested' WHERE id = ? AND status = 'growing'");
+        $claim->execute([$plantingRecordId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException('Planting record not found or already harvested.');
+        }
         db()->prepare(
             "INSERT INTO feed_harvest_records (planting_record_id, harvest_date, yield_kg, recorded_by) VALUES (?, ?, ?, ?)"
         )->execute([$plantingRecordId, $harvestDate, $yieldKg, (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)]);
-
-        db()->prepare("UPDATE feed_planting_records SET status = 'harvested' WHERE id = ?")->execute([$plantingRecordId]);
         db()->commit();
     } catch (Throwable $e) {
-        db()->rollBack();
+        if (db()->inTransaction()) db()->rollBack();
         throw $e;
     }
     log_activity('feed_production', 'create', 'feed_harvest_records', $plantingRecordId, "Harvested {$yieldKg}kg — awaiting transfer to Store");
 }
 
-/**
- * FR-FP04/FR-FP05, BR-FP02: fulfils an internal distribution request from
- * current Feed Warehouse stock. If stock can't fully cover it, the
- * shortfall is never silently dropped — it's flagged
- * "partially_fulfilled_backordered", and optionally raises a Finance
- * Purchase Request for the gap (soft-linked; works even if the Finance
- * module tables aren't installed).
- */
 function feed_distribution_request_create(string $unit, float $quantityKg): int
 {
     $stmt = db()->prepare(
@@ -2467,54 +2568,59 @@ function feed_distribution_request_create(string $unit, float $quantityKg): int
 
 function feed_distribution_request_fulfill(int $requestId, int $warehouseId, int $stockItemId): void
 {
-    $request = db()->query("SELECT * FROM feed_distribution_requests WHERE id = " . (int) $requestId)->fetch();
-    if (!$request || $request['status'] !== 'pending') {
-        throw new RuntimeException('This request is not pending.');
-    }
-
-    $available = stock_current($warehouseId, $stockItemId);
-    $needed = (float) $request['quantity_requested_kg'];
-    $toIssue = min($available, $needed);
-    $shortfall = $needed - $toIssue;
-
-    if ($toIssue > 0) {
-        stock_issue($warehouseId, $stockItemId, $toIssue, $request['requesting_unit']);
-    }
-
-    if ($shortfall <= 0) {
-        db()->prepare("UPDATE feed_distribution_requests SET quantity_fulfilled_kg = ?, status = 'fulfilled' WHERE id = ?")
-            ->execute([$toIssue, $requestId]);
-        log_activity('feed_production', 'update', 'feed_distribution_requests', $requestId, "Fully fulfilled: {$toIssue}kg issued to {$request['requesting_unit']}");
-        return;
-    }
-
-    // BR-FP02: shortfall never silently dropped — try to raise a Finance
-    // Purchase Request for the gap; degrade gracefully if Finance isn't installed.
-    $purchaseRequestId = null;
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
     try {
-        $stmt = db()->prepare(
-            "INSERT INTO fin_purchase_requests (stock_item_id, quantity, justification, requested_by, status) VALUES (?, ?, ?, ?, 'pending')"
-        );
-        $stmt->execute([$stockItemId, $shortfall, "Feed shortfall for {$request['requesting_unit']} distribution request #{$requestId}", (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)]);
-        $purchaseRequestId = (int) db()->lastInsertId();
-    } catch (Throwable $e) {
-        // Finance module's fin_purchase_requests table isn't installed yet — that's fine,
-        // the shortfall is still visible and explicit on the distribution request itself.
-    }
+        $reqStmt = db()->prepare("SELECT * FROM feed_distribution_requests WHERE id = ? FOR UPDATE");
+        $reqStmt->execute([$requestId]);
+        $request = $reqStmt->fetch();
+        if (!$request || $request['status'] !== 'pending') {
+            throw new RuntimeException('This request is not pending.');
+        }
+        $warehouseId = resolve_warehouse_for_item($stockItemId);
+        $available = stock_available_for_issue($warehouseId, $stockItemId);
+        $needed = (float) $request['quantity_requested_kg'];
+        $toIssue = min($available, $needed);
+        $shortfall = $needed - $toIssue;
 
-    $status = $purchaseRequestId ? 'triggered_purchase' : 'partially_fulfilled_backordered';
-    db()->prepare("UPDATE feed_distribution_requests SET quantity_fulfilled_kg = ?, status = ?, purchase_request_id = ? WHERE id = ?")
-        ->execute([$toIssue, $status, $purchaseRequestId, $requestId]);
-    log_activity('feed_production', 'update', 'feed_distribution_requests', $requestId, "Partial: {$toIssue}kg issued, {$shortfall}kg shortfall ({$status})");
+        if ($toIssue > 0) {
+            store_issue_stock($warehouseId, $stockItemId, $toIssue, $request['requesting_unit'], 'feed_distribution_requests', $requestId);
+        }
+
+        if ($shortfall <= 0.0001) {
+            $upd = db()->prepare("UPDATE feed_distribution_requests SET quantity_fulfilled_kg = ?, status = 'fulfilled' WHERE id = ? AND status = 'pending'");
+            $upd->execute([$toIssue, $requestId]);
+            if ($upd->rowCount() !== 1) throw new RuntimeException('This request is not pending.');
+            if ($ownsTx && db()->inTransaction()) db()->commit();
+            log_activity('feed_production', 'update', 'feed_distribution_requests', $requestId, "Fully fulfilled: {$toIssue}kg issued to {$request['requesting_unit']}");
+            return;
+        }
+
+        // BR-FP02: shortfall never silently dropped — raise a Finance
+        // Purchase Request for the gap; degrade gracefully if Finance isn't installed.
+        $purchaseRequestId = null;
+        try {
+            $stmt = db()->prepare(
+                "INSERT INTO fin_purchase_requests (stock_item_id, quantity, justification, requested_by, status) VALUES (?, ?, ?, ?, 'pending')"
+            );
+            $stmt->execute([$stockItemId, $shortfall, "Feed shortfall for {$request['requesting_unit']} distribution request #{$requestId}", (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)]);
+            $purchaseRequestId = (int) db()->lastInsertId();
+        } catch (Throwable $e) {
+            // Finance tables not installed — shortfall stays explicit on the request.
+        }
+
+        $status = $purchaseRequestId ? 'triggered_purchase' : 'partially_fulfilled_backordered';
+        $upd = db()->prepare("UPDATE feed_distribution_requests SET quantity_fulfilled_kg = ?, status = ?, purchase_request_id = ? WHERE id = ? AND status = 'pending'");
+        $upd->execute([$toIssue, $status, $purchaseRequestId, $requestId]);
+        if ($upd->rowCount() !== 1) throw new RuntimeException('This request is not pending.');
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+        log_activity('feed_production', 'update', 'feed_distribution_requests', $requestId, "Partial: {$toIssue}kg issued, {$shortfall}kg shortfall ({$status})");
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) db()->rollBack();
+        throw $e;
+    }
 }
 
-/* ===================== VETERINARY (cross-unit) ===================== */
-
-const VET_SUBJECT_TYPES = ['dairy_cow' => 'Dairy Cow', 'poultry_flock' => 'Poultry Flock', 'fish_stock' => 'Fish Stock'];
-
-// Resolves a polymorphic subject to a human label, e.g. "Cow AF-1001" or
-// "Poultry House 3 flock". Used everywhere a vet record needs to display
-// what it's actually about.
 function vet_subject_label(string $type, int $id): string
 {
     switch ($type) {
@@ -2684,13 +2790,34 @@ function vehicle_register(string $plate, ?string $type, ?float $capacityKg, ?str
  * Creates a vehicle dispatch for selling/delivering farm products.
  * Deducts stock from warehouse 1 and calculates total sales value.
  */
+// Weighted original FIFO cost of a dispatch's issue movements (for returns).
+function dispatch_original_unit_cost(int $dispatchId, int $stockItemId): float
+{
+    $stmt = db()->prepare(
+        "SELECT SUM(ABS(quantity) * COALESCE(unit_cost, 0)) / NULLIF(SUM(ABS(quantity)), 0)
+         FROM wh_stock_movements
+         WHERE reference_type = 'dist_dispatches' AND reference_id = ? AND movement_type = 'issue'"
+    );
+    $stmt->execute([$dispatchId]);
+    $cost = $stmt->fetchColumn();
+    if ($cost === false || $cost === null) {
+        $fb = db()->prepare("SELECT unit_cost FROM wh_stock_batches WHERE stock_item_id = ? ORDER BY received_date DESC, id DESC LIMIT 1");
+        $fb->execute([$stockItemId]);
+        $cost = $fb->fetchColumn();
+    }
+    return ($cost === false || $cost === null) ? 0.0 : (float)$cost;
+}
+
 function dispatch_create(?int $vehicleId, ?string $driverName, string $destination, int $warehouseId, int $stockItemId, float $quantity, float $unitPrice = 0.00, ?string $saleChannel = null, ?int $shopId = null): int
 {
     if ($quantity <= 0) {
         throw new InvalidArgumentException('Dispatch quantity must be greater than zero.');
     }
-
-    $totalPrice = $quantity * max(0, $unitPrice);
+    if ($unitPrice < 0) {
+        throw new InvalidArgumentException('Unit price cannot be negative.');
+    }
+    $warehouseId = resolve_warehouse_for_item($stockItemId);
+    $totalPrice = $quantity * $unitPrice;
 
     $ownsTx = false;
     if (!db()->inTransaction()) {
@@ -2698,6 +2825,17 @@ function dispatch_create(?int $vehicleId, ?string $driverName, string $destinati
         $ownsTx = true;
     }
     try {
+        if ($vehicleId) {
+            $vStmt = db()->prepare("SELECT status FROM dist_vehicles WHERE id = ? FOR UPDATE");
+            $vStmt->execute([$vehicleId]);
+            $vStatus = $vStmt->fetchColumn();
+            if ($vStatus === false) {
+                throw new InvalidArgumentException('Selected vehicle not found.');
+            }
+            if (in_array($vStatus, ['in_use', 'maintenance'], true)) {
+                throw new RuntimeException("Vehicle is {$vStatus} and cannot be dispatched.");
+            }
+        }
         $userId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
         $stmt = db()->prepare(
             "INSERT INTO dist_dispatches 
@@ -2755,8 +2893,8 @@ function dispatch_cancel(int $dispatchId, string $reason = 'Cancelled', ?int $ca
         if (!$disp) {
             throw new RuntimeException("Dispatch not found.");
         }
-        if (in_array($disp['status'], ['cancelled', 'failed'], true)) {
-            throw new RuntimeException("Dispatch is already {$disp['status']}.");
+        if ($disp['status'] !== 'dispatched') {
+            throw new RuntimeException("Only a dispatched (not yet delivered) dispatch can be cancelled; this one is {$disp['status']}.");
         }
         if ((float)$disp['amount_paid'] > 0) {
             throw new RuntimeException("Cannot cancel dispatch with recorded payments. Refund or void payment first.");
@@ -2766,14 +2904,17 @@ function dispatch_cancel(int $dispatchId, string $reason = 'Cancelled', ?int $ca
         $warehouseId = (int)$disp['warehouse_id'];
         $qty = (float)$disp['quantity_dispatched'];
 
-        // Update status to cancelled
-        db()->prepare("UPDATE dist_dispatches SET status = 'cancelled' WHERE id = ?")->execute([$dispatchId]);
+        $claim = db()->prepare("UPDATE dist_dispatches SET status = 'cancelled' WHERE id = ? AND status = 'dispatched'");
+        $claim->execute([$dispatchId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException('Dispatch is no longer in dispatched status.');
+        }
 
         // Restore stock: insert back as returned batch at original FIFO issue cost (not selling price)
         $pStmt = db()->prepare("SELECT partition_code FROM wh_stock_items WHERE id = ?");
         $pStmt->execute([$stockItemId]);
         $partitionCode = $pStmt->fetchColumn() ?: 'finished_products';
-        $batchNo = 'RET-DISP-' . $dispatchId . '-' . date('Ymd');
+        $batchNo = 'RET-DISP-' . $dispatchId . '-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
         $costStmt = db()->prepare(
             "SELECT SUM(ABS(quantity) * COALESCE(unit_cost, 0)) / NULLIF(SUM(ABS(quantity)), 0)
              FROM wh_stock_movements
@@ -2792,7 +2933,7 @@ function dispatch_cancel(int $dispatchId, string $reason = 'Cancelled', ?int $ca
             "INSERT INTO wh_stock_batches (warehouse_id, partition_code, stock_item_id, batch_number, quantity_on_hand, unit_cost, received_date, source)
              VALUES (?, ?, ?, ?, ?, ?, CURDATE(), 'return')"
         );
-        $batchStmt->execute([$warehouseId, $partitionCode, $stockItemId, $batchNo, $qty, $unitCost > 0 ? $unitCost : null]);
+        $batchStmt->execute([$warehouseId, $partitionCode, $stockItemId, $batchNo, $qty, $unitCost]);
         $batchId = (int)db()->lastInsertId();
 
         // Log return movement in wh_stock_movements
@@ -2800,7 +2941,7 @@ function dispatch_cancel(int $dispatchId, string $reason = 'Cancelled', ?int $ca
             "INSERT INTO wh_stock_movements (stock_item_id, warehouse_id, stock_batch_id, movement_type, quantity, unit_cost, reference_type, reference_id, notes, created_by, created_at)
              VALUES (?, ?, ?, 'return', ?, ?, 'dist_dispatches', ?, ?, ?, NOW())"
         );
-        $movStmt->execute([$stockItemId, $warehouseId, $batchId, $qty, $unitCost > 0 ? $unitCost : null, $dispatchId, "Restored stock from cancelled dispatch #{$dispatchId}: {$reason}", $userId]);
+        $movStmt->execute([$stockItemId, $warehouseId, $batchId, $qty, $unitCost, $dispatchId, "Restored stock from cancelled dispatch #{$dispatchId}: {$reason}", $userId]);
 
         // Sync item total quantity_on_hand
         warehouse_sync_item_total($stockItemId);
@@ -2923,13 +3064,36 @@ function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): v
         if (!$dispatch || $dispatch['status'] !== 'dispatched') {
             throw new RuntimeException('This dispatch is not awaiting delivery confirmation.');
         }
+        $dispatchedQty = (float)$dispatch['quantity_dispatched'];
+        if ($deliveredQuantity > $dispatchedQty + 0.0001) {
+            throw new InvalidArgumentException("Delivered quantity ({$deliveredQuantity}) cannot exceed dispatched quantity ({$dispatchedQty}).");
+        }
 
-        $variance = abs($deliveredQuantity - (float) $dispatch['quantity_dispatched']) > 0.01;
+        $shortfall = round($dispatchedQty - $deliveredQuantity, 2);
+        $variance = $shortfall > 0.01;
         $status = $variance ? 'partially_delivered' : 'delivered';
+        // Sale value follows what was actually delivered.
+        $newTotal = round((float)$dispatch['unit_price'] * $deliveredQuantity, 2);
+        $amountPaid = (float)$dispatch['amount_paid'];
+        $paymentStatus = $newTotal <= 0.01 ? ($amountPaid > 0 ? 'paid' : 'unpaid')
+            : ($amountPaid >= $newTotal - 0.01 ? 'paid' : ($amountPaid > 0 ? 'partial' : 'unpaid'));
 
-        db()->prepare(
-            "UPDATE dist_dispatches SET quantity_delivered = ?, variance_flagged = ?, status = ?, confirmed_at = NOW() WHERE id = ?"
-        )->execute([$deliveredQuantity, $variance ? 1 : 0, $status, $dispatchId]);
+        $claim = db()->prepare(
+            "UPDATE dist_dispatches SET quantity_delivered = ?, variance_flagged = ?, status = ?, total_price = ?, payment_status = ?, confirmed_at = NOW() WHERE id = ? AND status = 'dispatched'"
+        );
+        $claim->execute([$deliveredQuantity, $variance ? 1 : 0, $status, $newTotal, $paymentStatus, $dispatchId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException('This dispatch is not awaiting delivery confirmation.');
+        }
+
+        if ($shortfall > 0.01) {
+            // Missing goods come back into stock at original FIFO cost.
+            $origCost = dispatch_original_unit_cost($dispatchId, (int)$dispatch['stock_item_id']);
+            stock_receive((int)$dispatch['warehouse_id'], (int)$dispatch['stock_item_id'], $shortfall,
+                'distribution_return', null, 'dispatch_shortfall', $origCost,
+                'return', 'dist_dispatches', $dispatchId,
+                "Shortfall return from dispatch #{$dispatchId}: {$shortfall} not delivered");
+        }
 
         if (!empty($dispatch['vehicle_id'])) {
             db()->prepare("UPDATE dist_vehicles SET status = 'available' WHERE id = ?")->execute([(int)$dispatch['vehicle_id']]);
@@ -2937,12 +3101,12 @@ function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): v
 
         if ($variance) {
             db()->prepare("INSERT INTO notifications (module, priority, message) VALUES ('distribution', 'high', ?)")
-                ->execute(["Delivery variance on dispatch #{$dispatchId}: {$dispatch['quantity_dispatched']} dispatched, {$deliveredQuantity} delivered."]);
+                ->execute(["Delivery variance on dispatch #{$dispatchId}: {$dispatchedQty} dispatched, {$deliveredQuantity} delivered, {$shortfall} returned to stock."]);
         }
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
         }
-        log_activity('distribution', 'update', 'dist_dispatches', $dispatchId, "Delivery confirmed: {$deliveredQuantity} (dispatched {$dispatch['quantity_dispatched']})");
+        log_activity('distribution', 'update', 'dist_dispatches', $dispatchId, "Delivery confirmed: {$deliveredQuantity} (dispatched {$dispatchedQty}, shortfall {$shortfall} returned, total {$newTotal} ETB)");
     } catch (Throwable $e) {
         if ($ownsTx && db()->inTransaction()) {
             db()->rollBack();
@@ -2951,36 +3115,39 @@ function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): v
     }
 }
 
-/**
- * BR-DI02: a failed delivery requires an explicit stock-return entry — it
- * is never silently reversed. This is why it calls stock_receive() rather
- * than just decrementing a counter.
- */
 function dispatch_mark_failed(int $dispatchId): void
 {
-    $dispatch = db()->query("SELECT * FROM dist_dispatches WHERE id = " . (int) $dispatchId)->fetch();
-    if (!$dispatch || $dispatch['status'] !== 'dispatched') {
-        throw new RuntimeException('This dispatch cannot be marked failed from its current status.');
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
+    try {
+        $stmt = db()->prepare("SELECT * FROM dist_dispatches WHERE id = ? FOR UPDATE");
+        $stmt->execute([$dispatchId]);
+        $dispatch = $stmt->fetch();
+        if (!$dispatch || $dispatch['status'] !== 'dispatched') {
+            throw new RuntimeException('This dispatch cannot be marked failed from its current status.');
+        }
+        $claim = db()->prepare("UPDATE dist_dispatches SET status = 'failed', confirmed_at = NOW() WHERE id = ? AND status = 'dispatched'");
+        $claim->execute([$dispatchId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException('This dispatch cannot be marked failed from its current status.');
+        }
+        if (!empty($dispatch['vehicle_id'])) {
+            db()->prepare("UPDATE dist_vehicles SET status = 'available' WHERE id = ?")->execute([$dispatch['vehicle_id']]);
+        }
+        // Explicit stock-return entry at the original FIFO cost (BR-DI02).
+        $origCost = dispatch_original_unit_cost($dispatchId, (int)$dispatch['stock_item_id']);
+        stock_receive((int) $dispatch['warehouse_id'], (int) $dispatch['stock_item_id'],
+            (float) $dispatch['quantity_dispatched'], 'distribution_return', null, 'dispatch_failed_return',
+            $origCost, 'return', 'dist_dispatches', $dispatchId,
+            "Failed delivery return from dispatch #{$dispatchId}");
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) db()->rollBack();
+        throw $e;
     }
-
-    db()->prepare("UPDATE dist_dispatches SET status = 'failed', confirmed_at = NOW() WHERE id = ?")->execute([$dispatchId]);
-    if (!empty($dispatch['vehicle_id'])) {
-        db()->prepare("UPDATE dist_vehicles SET status = 'available' WHERE id = ?")->execute([$dispatch['vehicle_id']]);
-    }
-
-    // Explicit stock-return entry — the whole dispatched quantity comes back.
-    stock_receive((int) $dispatch['warehouse_id'], (int) $dispatch['stock_item_id'], (float) $dispatch['quantity_dispatched'], 'distribution_return');
-
-    log_activity('distribution', 'update', 'dist_dispatches', $dispatchId, "Delivery failed — {$dispatch['quantity_dispatched']} returned to warehouse (BR-DI02)");
+    log_activity('distribution', 'update', 'dist_dispatches', $dispatchId, "Delivery failed — stock returned to warehouse (BR-DI02)");
 }
 
-/**
- * SAD section 16.4: the single, narrow, outbound-only integration point
- * with the external Aleltu POS System. AF-EIFMS pushes confirmed delivery
- * data; it never reads sales, pricing, or customer data back. No live POS
- * endpoint is configured in this environment (see config/pos.php), so this
- * safely no-ops rather than failing the delivery confirmation.
- */
 function dispatch_push_to_pos(int $dispatchId, float $deliveredQuantity, string $destination): void
 {
     $webhookUrl = defined('POS_WEBHOOK_URL') ? POS_WEBHOOK_URL : '';
@@ -3463,7 +3630,11 @@ function store_send_to_warehouse(string $sourceType, ?string $sourceRef, int $wa
         'purchase', 'purchase_order' => 'RCV-ግዢ',
         default => 'RCV-' . strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $sourceType), 0, 4))
     };
-    $dispatchCode = $prefix . '-' . date('ymd') . '-' . rand(100, 999);
+    if ($sentQty <= 0) {
+        throw new InvalidArgumentException('Sent quantity must be greater than zero.');
+    }
+    $warehouseId = resolve_warehouse_for_item($stockItemId);
+    $dispatchCode = $prefix . '-' . date('ymd') . '-' . strtoupper(bin2hex(random_bytes(4)));
     $stmt = db()->prepare(
         "INSERT INTO wh_store_receiving (dispatch_code, source_type, source_reference, material_request_id, warehouse_id, stock_item_id, sent_quantity, sent_by, status)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_receipt')"
@@ -3505,7 +3676,10 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
             throw new RuntimeException("Receiving record not found or already processed.");
         }
 
-        if ($receivedQty != $row['sent_quantity'] && empty(trim($varianceReason ?? ''))) {
+        if ($receivedQty > (float)$row['sent_quantity'] + 0.0001) {
+            throw new InvalidArgumentException("Received quantity ({$receivedQty}) cannot exceed sent quantity ({$row['sent_quantity']}).");
+        }
+        if (abs($receivedQty - (float)$row['sent_quantity']) > 0.0001 && empty(trim($varianceReason ?? ''))) {
             throw new InvalidArgumentException("A reason is mandatory when received quantity ({$receivedQty}) differs from sent quantity ({$row['sent_quantity']}).");
         }
 
@@ -3524,7 +3698,7 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
         // Derive unit_cost from the linked PO so inventory valuation works.
         // PO total_amount / quantity = cost per unit. Falls back to 0 if not a purchase.
         $unitCost = 0.0;
-        if (!empty($row['source_reference']) && preg_match('/PO#(\d+)/', $row['source_reference'], $m)) {
+        if (!empty($row['source_reference']) && preg_match('/^PO\s?#(\d+)$/', trim($row['source_reference']), $m)) {
             $poStmt = db()->prepare("SELECT total_amount, quantity FROM fin_purchase_orders WHERE id = ?");
             $poStmt->execute([(int)$m[1]]);
             $po = $poStmt->fetch();
@@ -3533,13 +3707,16 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
             }
         }
 
-        // Add into warehouse stock ledger with exact received quantity and unit cost
+        // Add into warehouse stock ledger (item's resolved store) with exact
+        // received quantity and unit cost.
+        $row['warehouse_id'] = resolve_warehouse_for_item((int)$row['stock_item_id']);
         stock_receive($row['warehouse_id'], $row['stock_item_id'], $receivedQty, $row['source_type'] ?: 'purchase', null, 'receipt', $unitCost);
 
-        // If this receipt came from a Finance Purchase Order, update the PO status
-        if (!empty($row['source_reference']) && preg_match('/PO#(\d+)/', $row['source_reference'], $matches)) {
+        // If this receipt came from a Finance Purchase Order, update the PO
+        // status only if it is still awaiting receipt.
+        if (!empty($row['source_reference']) && preg_match('/^PO\s?#(\d+)$/', trim($row['source_reference']), $matches)) {
             $poId = (int) $matches[1];
-            db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ?")->execute([$poId]);
+            db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ? AND status IN ('approved', 'sent', 'pending_receipt')")->execute([$poId]);
         }
 
         // If linked to an original Department Material Request
@@ -3547,23 +3724,34 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
             $matReqId = (int) $row['material_request_id'];
             if ($postAction === 'send_to_dept') {
                 // Fetch requesting department (business_unit + id) so we issue stock out of warehouse cleanly (no phantom stock)
-                $mrStmt = db()->prepare("SELECT d.name AS dept_name, d.id AS dept_id, d.business_unit AS dept_unit_tag FROM dept_material_requests mr JOIN departments d ON d.id = mr.department_id WHERE mr.id = ?");
+                $mrStmt = db()->prepare("SELECT mr.*, d.name AS dept_name, d.id AS dept_id, d.business_unit AS dept_unit_tag FROM dept_material_requests mr JOIN departments d ON d.id = mr.department_id WHERE mr.id = ? FOR UPDATE");
                 $mrStmt->execute([$matReqId]);
                 $matReq = $mrStmt->fetch();
                 $deptUnitTag = ($matReq && !empty($matReq['dept_unit_tag'])) ? $matReq['dept_unit_tag'] : 'general_overhead';
 
-                $issueRes = store_issue_stock((int)$row['warehouse_id'], (int)$row['stock_item_id'], $receivedQty, $deptUnitTag, 'dept_material_requests', $matReqId);
-                $uCost = $issueRes['weighted_unit_cost'] ?? $unitCost;
-                $tCost = $issueRes['total_cost'] ?? round($receivedQty * $unitCost, 2);
-
-                db()->prepare("UPDATE dept_material_requests SET issued_quantity = issued_quantity + ?, status = 'sent_to_department', unit_cost = ?, total_cost = total_cost + ? WHERE id = ?")
-                    ->execute([$receivedQty, $uCost, $tCost, $matReqId]);
+                // Issue only what the department still needs; excess stays stored.
+                $remaining = $matReq ? max(0.0, (float)$matReq['requested_quantity'] - (float)$matReq['issued_quantity']) : 0.0;
+                $sendQty = min($receivedQty, $remaining);
+                if ($sendQty > 0) {
+                    $issueRes = store_issue_stock((int)$row['warehouse_id'], (int)$row['stock_item_id'], $sendQty, $deptUnitTag, 'dept_material_requests', $matReqId);
+                    $newIssued = (float)$matReq['issued_quantity'] + $sendQty;
+                    $newTotal = (float)($matReq['total_cost'] ?? 0) + (float)$issueRes['total_cost'];
+                    $newShortage = max(0.0, (float)$matReq['requested_quantity'] - $newIssued);
+                    $newStatus = $newShortage <= 0.0001 ? 'sent_to_department' : 'partially_issued';
+                    db()->prepare("UPDATE dept_material_requests SET issued_quantity = ?, shortage_quantity = ?, status = ?, unit_cost = ?, total_cost = ? WHERE id = ?")
+                        ->execute([$newIssued, $newShortage, $newStatus, $newIssued > 0 ? round($newTotal / $newIssued, 4) : 0, $newTotal, $matReqId]);
+                    if ($newStatus !== 'sent_to_department') {
+                        db()->prepare("UPDATE wh_store_receiving SET status = 'stored' WHERE id = ?")->execute([$receivingId]);
+                    }
+                } else {
+                    db()->prepare("UPDATE wh_store_receiving SET status = 'stored' WHERE id = ?")->execute([$receivingId]);
+                }
                 
-                if ($matReq) {
+                if ($matReq && $sendQty > 0) {
                     $deptUrl = in_array($deptUnitTag, ['dairy', 'poultry', 'fish'], true)
                         ? BASE_URL . "/modules/{$deptUnitTag}/material_request.php"
                         : BASE_URL . '/modules/warehouse/requisitions.php';
-                    notify_targeted($deptUnitTag, "መጋዘን {$receivedQty} {$row['item_name']} ለክፍልዎ ልኳል። እባክዎ ርክክቡን ያረጋግጡ።", 'high', null, null, (int)$matReq['dept_id'], $deptUrl);
+                    notify_targeted($deptUnitTag, "መጋዘን {$sendQty} {$row['item_name']} ለክፍልዎ ልኳል። እባክዎ ርክክቡን ያረጋግጡ።", 'high', null, null, (int)$matReq['dept_id'], $deptUrl);
                 }
             }
         }
@@ -3576,6 +3764,37 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
         if ($ownsTx && db()->inTransaction()) {
             db()->rollBack();
         }
+        throw $e;
+    }
+}
+
+// Reject a pending shipment: no stock is posted, reason is mandatory.
+function store_reject_receipt(int $receivingId, string $reason, int $rejectedBy): void
+{
+    if (trim($reason) === '') {
+        throw new InvalidArgumentException('A rejection reason is required.');
+    }
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
+    try {
+        $row = db()->prepare("SELECT id, dispatch_code, status FROM wh_store_receiving WHERE id = ? FOR UPDATE");
+        $row->execute([$receivingId]);
+        $row = $row->fetch();
+        if (!$row || $row['status'] !== 'pending_receipt') {
+            throw new RuntimeException('Receiving record not found or already processed.');
+        }
+        $claim = db()->prepare(
+            "UPDATE wh_store_receiving SET status = 'rejected', received_quantity = 0, variance_reason = ?, received_by = ?, received_at = NOW()
+             WHERE id = ? AND status = 'pending_receipt'"
+        );
+        $claim->execute([trim($reason), $rejectedBy, $receivingId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException('Receiving record not found or already processed.');
+        }
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+        log_activity('warehouse', 'reject', 'wh_store_receiving', $receivingId, "Rejected receipt {$row['dispatch_code']}: {$reason}");
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) db()->rollBack();
         throw $e;
     }
 }
@@ -3598,7 +3817,7 @@ function dept_material_request_create(int $deptId, int $stockItemId, float $requ
             $stockItemId = (int) $existingId;
         } else {
             // Auto-register in stock catalog
-            $cleanSku = 'REQ-' . strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $customNameTrim), 0, 5)) . '-' . rand(100, 999);
+            $cleanSku = 'REQ-' . strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $customNameTrim), 0, 5)) . '-' . strtoupper(bin2hex(random_bytes(3)));
             $pClass = 'feed';
             $insItem = db()->prepare("INSERT INTO wh_stock_items (sku, name, product_class, unit, is_perishable) VALUES (?, ?, ?, 'KG', 0)");
             $insItem->execute([$cleanSku, $customNameTrim, $pClass]);
@@ -3634,99 +3853,105 @@ function dept_material_request_fulfill(int $requestId, int $warehouseId, int $fu
         $ownsTx = true;
     }
     try {
-        // Atomically claim the request inside the transaction: only pending or partially_issued may be fulfilled
-        $claim = db()->prepare(
-            "UPDATE dept_material_requests
-             SET status = 'fulfilled'
-             WHERE id = ? AND status IN ('pending', 'partially_issued')"
+        // Lock the request row; only pending / partially_issued /
+        // shortage_purchase_raised (once stock exists) may be fulfilled.
+        $reqStmt = db()->prepare(
+            "SELECT r.*, i.name AS item_name, d.name AS dept_name, d.business_unit AS dept_unit_tag
+             FROM dept_material_requests r
+             JOIN wh_stock_items i ON i.id = r.stock_item_id
+             JOIN departments d ON d.id = r.department_id
+             WHERE r.id = ? FOR UPDATE"
         );
-        $claim->execute([$requestId]);
-        if ($claim->rowCount() !== 1) {
+        $reqStmt->execute([$requestId]);
+        $req = $reqStmt->fetch();
+        if (!$req || !in_array($req['status'], ['pending', 'partially_issued', 'shortage_purchase_raised'], true)) {
             throw new RuntimeException(
                 current_locale() === 'am'
                     ? 'ይህ የዕቃ ጥያቄ አልተገኘም ወይም ቀድሞ ተስተናግዷል።'
                     : 'Request not found or already processed.'
             );
         }
-
-        $reqStmt = db()->prepare(
-            "SELECT r.*, i.name AS item_name, d.name AS dept_name, d.business_unit AS dept_unit_tag
-             FROM dept_material_requests r 
-             JOIN wh_stock_items i ON i.id = r.stock_item_id
-             JOIN departments d ON d.id = r.department_id
-             WHERE r.id = ?"
-        );
-        $reqStmt->execute([$requestId]);
-        $req = $reqStmt->fetch();
-        if (!$req) {
-            throw new RuntimeException(
-                current_locale() === 'am'
-                    ? 'ይህ የዕቃ ጥያቄ አልተገኘም።'
-                    : 'Request not found.'
-            );
-        }
-
-        // The requesting department's business_unit (dairy | poultry | fish | warehouse | ...)
-        // is used both as the stock-issue destination_type (so finance_dept_costs can
-        // attribute consumption to the correct department) and as the notification
-        // module/link, so notifications route back to the department that actually asked.
+        $originalStatus = $req['status'];
         $deptUnitTag = $req['dept_unit_tag'] ?: 'general_overhead';
         $deptRequestLink = in_array($deptUnitTag, ['dairy', 'poultry', 'fish'], true)
             ? BASE_URL . "/modules/{$deptUnitTag}/material_request.php"
             : BASE_URL . "/modules/warehouse/requisitions.php";
-        
-        // Check available stock in warehouse
-        $availStmt = db()->prepare("SELECT COALESCE(SUM(quantity_on_hand), 0) FROM wh_stock_batches WHERE warehouse_id = ? AND stock_item_id = ? AND quantity_on_hand > 0");
-        $availStmt->execute([$warehouseId, $req['stock_item_id']]);
-        $availableStock = (float)$availStmt->fetchColumn();
-        $requested = (float)$req['requested_quantity'];
-        
-        if ($availableStock >= $requested) {
-            // Case A: Full stock available -> Issue stock & dispatch to department via FIFO
-            $issueRes = store_issue_stock($warehouseId, (int)$req['stock_item_id'], $requested, $deptUnitTag, 'dept_material_requests', $requestId);
-            $uCost = $issueRes['weighted_unit_cost'] ?? 0.0;
-            $tCost = $issueRes['total_cost'] ?? 0.0;
-            
-            db()->prepare("UPDATE dept_material_requests SET issued_quantity = ?, shortage_quantity = 0, status = 'sent_to_department', unit_cost = ?, total_cost = ?, fulfilled_by = ? WHERE id = ?")
-                ->execute([$requested, $uCost, $tCost, $fulfilledBy, $requestId]);
-            
-            notify_targeted($deptUnitTag, "Store has issued full {$requested} units of {$req['item_name']}. Please confirm physical receipt.", 'high', null, null, (int)$req['department_id'], $deptRequestLink);
-            log_activity('warehouse', 'update', 'dept_material_requests', $requestId, "Fulfilled material request #{$requestId} ({$requested} units issued @ {$uCost} ETB, total {$tCost} ETB)");
-        } elseif ($availableStock > 0) {
-            // Case B: Partial stock available -> Issue available + raise linked Purchase Request for shortage
-            $issued = $availableStock;
-            $shortage = $requested - $issued;
-            
-            $issueRes = store_issue_stock($warehouseId, (int)$req['stock_item_id'], $issued, $deptUnitTag, 'dept_material_requests', $requestId);
-            $uCost = $issueRes['weighted_unit_cost'] ?? 0.0;
-            $tCost = $issueRes['total_cost'] ?? 0.0;
-            
-            // Raise linked Purchase Request in Finance
-            $poReqStmt = db()->prepare("INSERT INTO fin_purchase_requests (material_request_id, stock_item_id, quantity, justification, requested_by, status) VALUES (?, ?, ?, ?, ?, 'pending')");
-            $poReqStmt->execute([$requestId, $req['stock_item_id'], $shortage, "Shortage from {$req['dept_name']} material requisition #{$requestId}", $fulfilledBy]);
-            $poReqId = (int)db()->lastInsertId();
-            
-            db()->prepare("UPDATE dept_material_requests SET issued_quantity = ?, shortage_quantity = ?, status = 'shortage_purchase_raised', purchase_request_id = ?, unit_cost = ?, total_cost = ?, fulfilled_by = ? WHERE id = ?")
-                ->execute([$issued, $shortage, $poReqId, $uCost, $tCost, $fulfilledBy, $requestId]);
-            
-            notify_targeted('finance', "Shortage purchase required: {$shortage} units of {$req['item_name']} for {$req['dept_name']}.", 'high', null, 10, null, BASE_URL . '/modules/finance/purchasing.php');
-            notify_targeted($deptUnitTag, "Store issued partial stock ({$issued} units). Shortage of {$shortage} units forwarded to Finance for purchase.", 'medium', null, null, (int)$req['department_id'], $deptRequestLink);
-            log_activity('warehouse', 'update', 'dept_material_requests', $requestId, "Partially fulfilled #{$requestId}: issued {$issued} @ {$uCost} ETB, shortage {$shortage} forwarded to Finance as PR #{$poReqId}");
-        } else {
-            // Case C: No stock available -> Forward entire quantity to Finance for purchase
-            $shortage = $requested;
-            $poReqStmt = db()->prepare("INSERT INTO fin_purchase_requests (material_request_id, stock_item_id, quantity, justification, requested_by, status) VALUES (?, ?, ?, ?, ?, 'pending')");
-            $poReqStmt->execute([$requestId, $req['stock_item_id'], $shortage, "Out of stock: {$req['dept_name']} material requisition #{$requestId}", $fulfilledBy]);
-            $poReqId = (int)db()->lastInsertId();
-            
-            db()->prepare("UPDATE dept_material_requests SET issued_quantity = 0, shortage_quantity = ?, status = 'shortage_purchase_raised', purchase_request_id = ?, fulfilled_by = ? WHERE id = ?")
-                ->execute([$shortage, $poReqId, $fulfilledBy, $requestId]);
-            
-            notify_targeted('finance', "Out of stock purchase required: {$shortage} units of {$req['item_name']} for {$req['dept_name']}.", 'high', null, 10, null, BASE_URL . '/modules/finance/purchasing.php');
-            notify_targeted($deptUnitTag, "Item is out of stock. Full request ({$shortage} units) forwarded to Finance for purchase.", 'medium', null, null, (int)$req['department_id'], $deptRequestLink);
-            log_activity('warehouse', 'update', 'dept_material_requests', $requestId, "Out of stock for #{$requestId}: forwarded full {$shortage} units to Finance as PR #{$poReqId}");
+
+        // Partial remainder: only what is still owed can be issued, and
+        // issued_quantity / total_cost accumulate across fulfillments.
+        $remaining = max(0.0, (float)$req['requested_quantity'] - (float)$req['issued_quantity']);
+        if ($remaining <= 0.0001) {
+            throw new RuntimeException('This request has already been issued in full.');
         }
-        
+        $warehouseId = resolve_warehouse_for_item((int)$req['stock_item_id']);
+        $availableStock = stock_available_for_issue($warehouseId, (int)$req['stock_item_id']);
+        $issueQty = min($availableStock, $remaining);
+        $shortage = round($remaining - $issueQty, 2);
+
+        if ($originalStatus === 'shortage_purchase_raised' && $issueQty <= 0) {
+            throw new RuntimeException(
+                current_locale() === 'am'
+                    ? 'ዕቃው አሁንም በመጋዘን የለም፤ የግዢ ሂደቱ እየተካሄደ ነው።'
+                    : 'Still no stock available; the shortage purchase is already in progress.'
+            );
+        }
+
+        $newIssued = (float)$req['issued_quantity'];
+        $newTotal = (float)($req['total_cost'] ?? 0);
+        if ($issueQty > 0) {
+            $issueRes = store_issue_stock($warehouseId, (int)$req['stock_item_id'], $issueQty, $deptUnitTag, 'dept_material_requests', $requestId);
+            $newIssued += $issueQty;
+            $newTotal += (float)$issueRes['total_cost'];
+        }
+
+        // Raise a shortage purchase request only when none is already open
+        // for this requisition (no duplicate PRs on re-fulfill).
+        $poReqId = !empty($req['purchase_request_id']) ? (int)$req['purchase_request_id'] : null;
+        if ($shortage > 0.0001) {
+            $openPr = db()->prepare("SELECT id FROM fin_purchase_requests WHERE material_request_id = ? AND status IN ('pending', 'converted_to_po') ORDER BY id DESC LIMIT 1");
+            $openPr->execute([$requestId]);
+            $openPrId = $openPr->fetchColumn();
+            if ($openPrId) {
+                $poReqId = (int)$openPrId;
+            } else {
+                $poReqStmt = db()->prepare("INSERT INTO fin_purchase_requests (material_request_id, stock_item_id, quantity, justification, requested_by, status) VALUES (?, ?, ?, ?, ?, 'pending')");
+                $poReqStmt->execute([$requestId, $req['stock_item_id'], $shortage, "Shortage from {$req['dept_name']} material requisition #{$requestId}", $fulfilledBy]);
+                $poReqId = (int)db()->lastInsertId();
+                notify_targeted('finance', "Shortage purchase required: {$shortage} units of {$req['item_name']} for {$req['dept_name']}.", 'high', null, 10, null, BASE_URL . '/modules/finance/purchasing.php');
+            }
+        }
+
+        if ($shortage <= 0.0001) {
+            $newStatus = 'sent_to_department';
+        } elseif ($issueQty > 0) {
+            $newStatus = 'partially_issued';
+        } else {
+            $newStatus = 'shortage_purchase_raised';
+        }
+
+        $upd = db()->prepare(
+            "UPDATE dept_material_requests
+             SET issued_quantity = ?, shortage_quantity = ?, status = ?, purchase_request_id = ?,
+                 unit_cost = ?, total_cost = ?, fulfilled_by = ?
+             WHERE id = ? AND status = ?"
+        );
+        $upd->execute([
+            $newIssued, max(0.0, $shortage), $newStatus, $poReqId,
+            $newIssued > 0 ? round($newTotal / $newIssued, 4) : 0, $newTotal,
+            $fulfilledBy, $requestId, $originalStatus,
+        ]);
+        if ($upd->rowCount() !== 1) {
+            throw new RuntimeException('Request was already processed.');
+        }
+
+        if ($issueQty > 0) {
+            notify_targeted($deptUnitTag, "Store has issued {$issueQty} units of {$req['item_name']}. Please confirm physical receipt.", 'high', null, null, (int)$req['department_id'], $deptRequestLink);
+        } else {
+            notify_targeted($deptUnitTag, "Item is out of stock. Full request ({$shortage} units) forwarded to Finance for purchase.", 'medium', null, null, (int)$req['department_id'], $deptRequestLink);
+        }
+        log_activity('warehouse', 'update', 'dept_material_requests', $requestId,
+            "Fulfill #{$requestId}: issued {$issueQty} (total issued {$newIssued}), shortage {$shortage}, status {$newStatus}");
+
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
         }
@@ -3738,7 +3963,6 @@ function dept_material_request_fulfill(int $requestId, int $warehouseId, int $fu
     }
 }
 
-// Department confirms it physically received the goods
 function dept_material_request_confirm_received(int $requestId, int $confirmedBy): void
 {
     $ownsTx = false;
@@ -3753,11 +3977,12 @@ function dept_material_request_confirm_received(int $requestId, int $confirmedBy
         if (!$req) {
             throw new RuntimeException("Request not found.");
         }
-        if ($req['status'] === 'completed' || $req['received_confirmed_at']) {
-            throw new RuntimeException("Already confirmed received.");
+        if (!in_array($req['status'], ['sent_to_department', 'fulfilled', 'partially_issued'], true)
+            || (float)$req['issued_quantity'] <= 0 || $req['received_confirmed_at']) {
+            throw new RuntimeException("Only an issued, unconfirmed dispatch can be confirmed received.");
         }
 
-        $updated = db()->prepare("UPDATE dept_material_requests SET status = 'completed', received_confirmed_at = NOW(), received_confirmed_by = ? WHERE id = ? AND status != 'completed'");
+        $updated = db()->prepare("UPDATE dept_material_requests SET status = 'completed', received_confirmed_at = NOW(), received_confirmed_by = ? WHERE id = ? AND status IN ('sent_to_department', 'fulfilled', 'partially_issued') AND issued_quantity > 0 AND received_confirmed_at IS NULL");
         $updated->execute([$confirmedBy, $requestId]);
         if ($updated->rowCount() === 0) {
             throw new RuntimeException("Already confirmed received.");
@@ -3782,8 +4007,9 @@ function warehouse_direct_issue_to_dept(int $warehouseId, int $stockItemId, floa
     if ($quantity <= 0) {
         throw new InvalidArgumentException("Quantity must be greater than zero.");
     }
-    $current = stock_current($warehouseId, $stockItemId);
-    if ($quantity > $current) {
+    $warehouseId = resolve_warehouse_for_item($stockItemId);
+    $current = stock_available_for_issue($warehouseId, $stockItemId);
+    if ($quantity > $current + 0.0001) {
         throw new RuntimeException("Cannot issue {$quantity} units; only {$current} units currently available in warehouse.");
     }
 
@@ -3808,26 +4034,24 @@ function warehouse_direct_issue_to_dept(int $warehouseId, int $stockItemId, floa
         $ownsTx = true;
     }
     try {
-        // 1. Deduct stock physically from warehouse via FIFO with cost tracking
-        $issueRes = store_issue_stock($warehouseId, $stockItemId, $quantity, $deptUnitTag, 'dept_material_requests');
-        $uCost = $issueRes['weighted_unit_cost'] ?? 0.0;
-        $tCost = $issueRes['total_cost'] ?? 0.0;
-
-        // 2. Insert into dept_material_requests with status 'sent_to_department' and recorded costs
+        // Insert the request FIRST so the stock movement references its real
+        // id from the start (no after-the-fact movement rewrite that could
+        // collide with another request's movement).
         $fullNote = '🚚 በቀጥታ ከመጋዘን የተላከ (Direct Issue - no prior requisition)' . ($note !== '' ? ' | ' . $note : '');
         $stmt = db()->prepare(
             "INSERT INTO dept_material_requests (department_id, stock_item_id, requested_quantity, issued_quantity, shortage_quantity, status, unit_cost, total_cost, requested_by, fulfilled_by, note, created_at)
-             VALUES (?, ?, ?, ?, 0.00, 'sent_to_department', ?, ?, ?, ?, ?, NOW())"
+             VALUES (?, ?, ?, ?, 0.00, 'sent_to_department', 0, 0, ?, ?, ?, NOW())"
         );
-        $stmt->execute([$departmentId, $stockItemId, $quantity, $quantity, $uCost, $tCost, $issuedBy, $issuedBy, $fullNote]);
+        $stmt->execute([$departmentId, $stockItemId, $quantity, $quantity, $issuedBy, $issuedBy, $fullNote]);
         $reqId = (int) db()->lastInsertId();
 
-        // Update reference_id on stock movement
-        db()->prepare("UPDATE wh_stock_movements SET reference_id = ? WHERE reference_type = 'dept_material_requests' AND reference_id = ? AND movement_type = 'issue'")
-            ->execute([$reqId, $issueRes['issue_id']]);
+        $issueRes = store_issue_stock($warehouseId, $stockItemId, $quantity, $deptUnitTag, 'dept_material_requests', $reqId);
+        db()->prepare("UPDATE dept_material_requests SET unit_cost = ?, total_cost = ? WHERE id = ?")
+            ->execute([(float)$issueRes['weighted_unit_cost'], (float)$issueRes['total_cost'], $reqId]);
 
-        // 3. Notify department manager to acknowledge receipt
-        $deptRequestLink = BASE_URL . "/modules/{$deptUnitTag}/material_request.php";
+        $deptRequestLink = in_array($deptUnitTag, ['dairy', 'poultry', 'fish'], true)
+            ? BASE_URL . "/modules/{$deptUnitTag}/material_request.php"
+            : BASE_URL . '/modules/warehouse/requisitions.php';
         notify_targeted($deptUnitTag, "🚚 ማዕከላዊ መጋዘን {$quantity} {$it['unit']} {$it['name']} ልኮልዎታል። እባክዎ ርክክቡን ያረጋግጡ (Please confirm receipt).", 'high', null, null, $departmentId, $deptRequestLink);
 
         log_activity('warehouse', 'create', 'dept_material_requests', $reqId, "Direct warehouse issue of {$quantity} {$it['unit']} of {$it['name']} to department {$d['name']} (Req #{$reqId}). Pending confirmation.");
@@ -3844,7 +4068,45 @@ function warehouse_direct_issue_to_dept(int $warehouseId, int $stockItemId, floa
     }
 }
 
-// Controlled Stock Adjustment with Workflow & Approvals
+// Cancel/return an unconfirmed department dispatch: restores the issued
+// stock at its recorded unit cost with a return movement, exactly once,
+// only before the department confirms receipt.
+function dept_material_request_cancel_return(int $requestId, int $cancelledBy, string $reason = ''): void
+{
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
+    try {
+        $stmt = db()->prepare("SELECT * FROM dept_material_requests WHERE id = ? FOR UPDATE");
+        $stmt->execute([$requestId]);
+        $req = $stmt->fetch();
+        if (!$req
+            || !in_array($req['status'], ['sent_to_department', 'fulfilled'], true)
+            || $req['received_confirmed_at']
+            || (float)$req['issued_quantity'] <= 0) {
+            throw new RuntimeException('Only an unconfirmed sent/fulfilled dispatch can be cancelled and returned.');
+        }
+        $claim = db()->prepare(
+            "UPDATE dept_material_requests SET status = 'cancelled'
+             WHERE id = ? AND status IN ('sent_to_department', 'fulfilled') AND received_confirmed_at IS NULL"
+        );
+        $claim->execute([$requestId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException('Dispatch was already processed.');
+        }
+        $qty = (float)$req['issued_quantity'];
+        $unitCost = $qty > 0 ? round((float)($req['total_cost'] ?? 0) / $qty, 4) : (float)($req['unit_cost'] ?? 0);
+        $warehouseId = resolve_warehouse_for_item((int)$req['stock_item_id']);
+        stock_receive($warehouseId, (int)$req['stock_item_id'], $qty, 'dept_return', null, 'dept_dispatch_return',
+            $unitCost, 'return', 'dept_material_requests', $requestId,
+            'Department dispatch cancelled/returned' . ($reason !== '' ? ": {$reason}" : ''));
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+        log_activity('warehouse', 'cancel', 'dept_material_requests', $requestId, "Cancelled dept dispatch #{$requestId}; {$qty} units returned to stock @ {$unitCost} ETB. {$reason}");
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) db()->rollBack();
+        throw $e;
+    }
+}
+
 function stock_adjust_request(int $warehouseId, int $stockItemId, string $type, float $quantity, string $reason, int $userId): int
 {
     if ($quantity <= 0) {
@@ -3853,9 +4115,10 @@ function stock_adjust_request(int $warehouseId, int $stockItemId, string $type, 
     if (empty(trim($reason))) {
         throw new InvalidArgumentException("A valid reason is required for stock adjustments.");
     }
+    $warehouseId = resolve_warehouse_for_item($stockItemId);
     if ($type === 'decrease') {
-        $current = stock_current($warehouseId, $stockItemId);
-        if ($quantity > $current) {
+        $current = stock_available_for_issue($warehouseId, $stockItemId, true);
+        if ($quantity > $current + 0.0001) {
             throw new RuntimeException("Cannot request adjustment of {$quantity} units; only {$current} units currently available in warehouse.");
         }
     }
@@ -3873,40 +4136,50 @@ function stock_adjust_request(int $warehouseId, int $stockItemId, string $type, 
 
 function stock_adjust_approve(int $adjustmentId, int $approverId): void
 {
-    $stmt = db()->prepare("SELECT * FROM wh_stock_adjustments WHERE id = ?");
-    $stmt->execute([$adjustmentId]);
-    $adj = $stmt->fetch();
-    if (!$adj) {
-        throw new RuntimeException("Stock adjustment record #{$adjustmentId} not found.");
-    }
-    if ($adj['status'] !== 'pending') {
-        throw new RuntimeException("This stock adjustment is already {$adj['status']}.");
-    }
-
-    $warehouseId = (int) $adj['warehouse_id'];
-    $stockItemId = (int) $adj['stock_item_id'];
-    $type = $adj['adjustment_type'];
-    $quantity = (float) $adj['quantity'];
-    $reason = $adj['reason'];
-
     $ownsTx = false;
     if (!db()->inTransaction()) {
         db()->beginTransaction();
         $ownsTx = true;
     }
     try {
-        if ($type === 'decrease') {
-            $current = stock_current($warehouseId, $stockItemId);
-            if ($quantity > $current) {
-                throw new RuntimeException("Cannot apply decrease of {$quantity} units; current available stock is only {$current}.");
-            }
-            stock_issue($warehouseId, $stockItemId, $quantity, 'stock_adjustment');
-        } else {
-            stock_receive($warehouseId, $stockItemId, $quantity, 'stock_adjustment', null, 'adjustment');
+        $stmt = db()->prepare("SELECT * FROM wh_stock_adjustments WHERE id = ? FOR UPDATE");
+        $stmt->execute([$adjustmentId]);
+        $adj = $stmt->fetch();
+        if (!$adj) {
+            throw new RuntimeException("Stock adjustment record #{$adjustmentId} not found.");
+        }
+        // Claim first: guarded pending -> approved before any stock change.
+        $claim = db()->prepare("UPDATE wh_stock_adjustments SET status = 'approved', approved_by = ?, approved_at = NOW() WHERE id = ? AND status = 'pending'");
+        $claim->execute([$approverId, $adjustmentId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException("This stock adjustment is already {$adj['status']}.");
         }
 
-        $upd = db()->prepare("UPDATE wh_stock_adjustments SET status = 'approved', approved_by = ?, approved_at = NOW() WHERE id = ?");
-        $upd->execute([$approverId, $adjustmentId]);
+        $warehouseId = (int) $adj['warehouse_id'];
+        $stockItemId = (int) $adj['stock_item_id'];
+        $type = $adj['adjustment_type'];
+        $quantity = (float) $adj['quantity'];
+        $reason = (string)$adj['reason'];
+
+        if ($type === 'decrease') {
+            $current = stock_available_for_issue($warehouseId, $stockItemId, true);
+            if ($quantity > $current + 0.0001) {
+                throw new RuntimeException("Cannot apply decrease of {$quantity} units; current available stock is only {$current}.");
+            }
+            // Write-off may take expired batches; movement is an adjustment
+            // referencing this adjustment, reason in notes.
+            $res = store_issue_stock($warehouseId, $stockItemId, $quantity, 'stock_adjustment',
+                'wh_stock_adjustments', $adjustmentId, true, 'adjustment', $reason);
+            if (!empty($res['batch_ids'])) {
+                db()->prepare("UPDATE wh_stock_adjustments SET stock_batch_id = ? WHERE id = ?")
+                    ->execute([$res['batch_ids'][0], $adjustmentId]);
+            }
+        } else {
+            $batchId = stock_receive($warehouseId, $stockItemId, $quantity, 'stock_adjustment', null, 'adjustment', 0.0,
+                'adjustment', 'wh_stock_adjustments', $adjustmentId, $reason);
+            db()->prepare("UPDATE wh_stock_adjustments SET stock_batch_id = ? WHERE id = ?")
+                ->execute([$batchId, $adjustmentId]);
+        }
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
@@ -3922,23 +4195,28 @@ function stock_adjust_approve(int $adjustmentId, int $approverId): void
 
 function stock_adjust_reject(int $adjustmentId, int $approverId, string $rejectionReason = ''): void
 {
-    $stmt = db()->prepare("SELECT * FROM wh_stock_adjustments WHERE id = ?");
-    $stmt->execute([$adjustmentId]);
-    $adj = $stmt->fetch();
-    if (!$adj) {
-        throw new RuntimeException("Stock adjustment record #{$adjustmentId} not found.");
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
+    try {
+        $stmt = db()->prepare("SELECT status FROM wh_stock_adjustments WHERE id = ? FOR UPDATE");
+        $stmt->execute([$adjustmentId]);
+        $adj = $stmt->fetch();
+        if (!$adj) {
+            throw new RuntimeException("Stock adjustment record #{$adjustmentId} not found.");
+        }
+        $claim = db()->prepare("UPDATE wh_stock_adjustments SET status = 'rejected', approved_by = ?, approved_at = NOW(), rejection_reason = ? WHERE id = ? AND status = 'pending'");
+        $claim->execute([$approverId, trim($rejectionReason), $adjustmentId]);
+        if ($claim->rowCount() !== 1) {
+            throw new RuntimeException("This stock adjustment is already {$adj['status']}.");
+        }
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) db()->rollBack();
+        throw $e;
     }
-    if ($adj['status'] !== 'pending') {
-        throw new RuntimeException("This stock adjustment is already {$adj['status']}.");
-    }
-
-    $upd = db()->prepare("UPDATE wh_stock_adjustments SET status = 'rejected', approved_by = ?, approved_at = NOW(), rejection_reason = ? WHERE id = ?");
-    $upd->execute([$approverId, trim($rejectionReason), $adjustmentId]);
-
     log_activity('warehouse', 'reject', 'wh_stock_adjustments', $adjustmentId, "Stock adjustment #{$adjustmentId} rejected by User #{$approverId}. Reason: {$rejectionReason}");
 }
 
-// Backward-compatible wrapper for direct adjustment (used if super_admin approves immediately)
 function stock_adjust(int $warehouseId, int $stockItemId, string $type, float $quantity, string $reason, int $userId): void
 {
     $adjId = stock_adjust_request($warehouseId, $stockItemId, $type, $quantity, $reason, $userId);
@@ -3949,11 +4227,46 @@ function stock_adjust(int $warehouseId, int $stockItemId, string $type, float $q
 // so department/store screens never need a manual "choose warehouse" dropdown.
 function resolve_warehouse_for_item(int $stockItemId = 0): int
 {
-    // The farm operates 1 unified Central Main Warehouse
-    return 1;
+    // Proper multi-store: each item lives in its own physical store.
+    //   eggs  -> 'Egg Store' (by name)      fish -> 'Fish Cold Store' (by name)
+    //   feed / milk / medicine -> first warehouse of that product_class
+    //   anything else (or a missing store) -> warehouse 1
+    if ($stockItemId <= 0) return 1;
+    $stmt = db()->prepare("SELECT sku, product_class, department_scope FROM wh_stock_items WHERE id = ?");
+    $stmt->execute([$stockItemId]);
+    $item = $stmt->fetch();
+    if (!$item) return 1;
+    $sku = strtoupper((string)($item['sku'] ?? ''));
+    $class = strtolower((string)($item['product_class'] ?? ''));
+    $scope = strtolower((string)($item['department_scope'] ?? ''));
+
+    $byName = function (string $name): int {
+        $s = db()->prepare("SELECT id FROM wh_warehouses WHERE name = ? ORDER BY id ASC LIMIT 1");
+        $s->execute([$name]);
+        return (int)($s->fetchColumn() ?: 0);
+    };
+    $byClass = function (string $cls): int {
+        $s = db()->prepare("SELECT id FROM wh_warehouses WHERE product_class = ? ORDER BY id ASC LIMIT 1");
+        $s->execute([$cls]);
+        return (int)($s->fetchColumn() ?: 0);
+    };
+
+    $id = 0;
+    if ($sku === 'EGG-TABLE-01' || $class === 'eggs') {
+        $id = $byName('Egg Store') ?: $byClass('eggs');
+    } elseif ($class === 'feed' || str_starts_with($sku, 'FEED-') || str_starts_with($sku, 'RAW-')) {
+        // Feed class wins over a fish department scope (FEED-FISH-01 is feed).
+        $id = $byClass('feed');
+    } elseif ($class === 'milk' || $sku === 'MILK-RAW') {
+        $id = $byClass('milk');
+    } elseif ($class === 'medicine') {
+        $id = $byClass('medicine');
+    } elseif (str_starts_with($sku, 'FISH-') || $class === 'fish' || $scope === 'fish') {
+        $id = $byName('Fish Cold Store') ?: $byClass('fish');
+    }
+    return $id > 0 ? $id : 1;
 }
 
-// Looks up a role's id by name (avoids hardcoded role-id numbers scattered in code).
 function role_id_by_name(string $roleName): ?int
 {
     static $cache = [];
@@ -4675,8 +4988,15 @@ function production_create_milk_receiving(array $d): int
     $source = $d['source_type'] ?? '';
     if (!in_array($source, ['farm_transfer', 'external_supplier', 'shop_buyback'], true)) throw new InvalidArgumentException('Invalid milk source.');
     if ($source === 'shop_buyback' && empty($d['original_dispatch_reference'])) throw new InvalidArgumentException('Shop buyback requires the original dispatch reference.');
+    if ($source === 'farm_transfer') {
+        $ref = trim((string)($d['source_reference'] ?? ''));
+        if ($ref === '') throw new InvalidArgumentException('Farm transfer requires the dairy milk transfer reference (source reference).');
+        $dup = db()->prepare("SELECT id FROM pr_milk_receivings WHERE source_type = 'farm_transfer' AND source_reference = ? AND qc_status <> 'rejected' LIMIT 1");
+        $dup->execute([$ref]);
+        if ($dup->fetchColumn()) throw new RuntimeException('This dairy milk transfer reference was already received into Production; duplicate farm transfer is not allowed.');
+    }
     $uid = (int)current_user()['id'];
-    $number = 'MR-' . date('YmdHis') . '-' . random_int(100, 999);
+    $number = 'MR-' . date('YmdHis') . '-' . strtoupper(bin2hex(random_bytes(3)));
     $prod = production_location_warehouse('production'); $quarantine = production_location_warehouse('quarantine');
     $accounting = $source === 'shop_buyback' ? 'pending_decision' : 'not_required';
     $method = $d['settlement_method'] ?? null;
@@ -4692,40 +5012,96 @@ function production_approve_milk_receiving(int $id, float $accepted, float $reje
     if ($accepted < 0 || $rejected < 0 || $quarantined < 0) throw new InvalidArgumentException('QC quantities cannot be negative.');
     db()->beginTransaction();
     try {
-        $s=db()->prepare("SELECT * FROM pr_milk_receivings WHERE id=? FOR UPDATE"); $s->execute([$id]); $r=$s->fetch();
+        $s = db()->prepare("SELECT * FROM pr_milk_receivings WHERE id = ? FOR UPDATE");
+        $s->execute([$id]);
+        $r = $s->fetch();
         if (!$r || $r['qc_status'] !== 'pending') throw new RuntimeException('Receiving is already processed or does not exist.');
         if ((int)$r['received_by'] === (int)current_user()['id']) throw new RuntimeException('The receiver cannot independently verify the same milk receiving.');
-        if (abs(($accepted+$rejected+$quarantined)-(float)$r['physical_quantity_liters']) > .01) throw new InvalidArgumentException('Accepted, rejected and quarantined quantities must equal physical quantity.');
-        $raw = db()->prepare("SELECT id FROM wh_stock_items WHERE product_class='milk' AND unit IN ('L','l') ORDER BY id LIMIT 1"); $raw->execute(); $rawItem=(int)$raw->fetchColumn(); if (!$rawItem) throw new RuntimeException('Configure a raw milk stock item with unit L first.');
-        $acceptedBatch=null; $quarantineBatch=null;
-        if ($accepted > 0) $acceptedBatch=stock_receive((int)$r['production_warehouse_id'],$rawItem,$accepted,'production_milk_receiving',$r['expiry_date'],'mr_'.$id,(float)$r['unit_cost']);
-        if ($quarantined > 0) $quarantineBatch=stock_receive((int)$r['quarantine_warehouse_id'],$rawItem,$quarantined,'production_milk_quarantine',$r['expiry_date'],'mrq_'.$id,(float)$r['unit_cost']);
-        $status=$quarantined>0 ? 'quarantined' : ($accepted>0 ? 'approved' : 'rejected');
-        db()->prepare("UPDATE pr_milk_receivings SET accepted_quantity_liters=?, rejected_quantity_liters=?, quarantined_quantity_liters=?, qc_status=?, quality_notes=?, rejection_reason=?, quarantine_reason=?, verified_by=?, approved_by=?, approved_at=NOW(), accepted_stock_batch_id=?, quarantine_stock_batch_id=? WHERE id=?")
-          ->execute([$accepted,$rejected,$quarantined,$status,$notes?:null,$rejectionReason?:null,$quarantineReason?:null,(int)current_user()['id'],(int)current_user()['id'],$acceptedBatch,$quarantineBatch,$id]);
-        production_audit('milk_receiving',$id,'qc_approved',"accepted {$accepted} L; rejected {$rejected} L; quarantine {$quarantined} L"); db()->commit();
-    } catch(Throwable $e) { if(db()->inTransaction()) db()->rollBack(); throw $e; }
+        if (abs(($accepted + $rejected + $quarantined) - (float)$r['physical_quantity_liters']) > .01) throw new InvalidArgumentException('Accepted, rejected and quarantined quantities must equal physical quantity.');
+
+        // Raw milk is MILK-RAW by SKU; its unit is 'liters' (not only 'L').
+        $rawStmt = db()->prepare("SELECT id, unit FROM wh_stock_items WHERE sku = 'MILK-RAW' LIMIT 1");
+        $rawStmt->execute();
+        $raw = $rawStmt->fetch();
+        if (!$raw) throw new RuntimeException('Configure the raw milk stock item (MILK-RAW) first.');
+        if (!in_array(strtolower(trim((string)$raw['unit'])), ['l', 'liter', 'liters', 'litre', 'litres'], true)) {
+            throw new RuntimeException("MILK-RAW unit must be liters (found '{$raw['unit']}').");
+        }
+        $rawItem = (int)$raw['id'];
+        $unitCost = (float)$r['unit_cost'];
+
+        if ($r['source_type'] === 'farm_transfer') {
+            // Farm milk already sits in the Milk Cold Store: deduct the
+            // accepted + quarantined quantity from there (FIFO) so the same
+            // milk is never counted in two stores. Rejected milk is not
+            // transferred. Duplicate dairy-transfer references are refused.
+            $ref = trim((string)($r['source_reference'] ?? ''));
+            if ($ref === '') throw new InvalidArgumentException('Farm transfer requires the dairy milk transfer reference.');
+            $dup = db()->prepare("SELECT id FROM pr_milk_receivings WHERE source_type = 'farm_transfer' AND source_reference = ? AND id <> ? AND qc_status IN ('approved', 'quarantined') LIMIT 1");
+            $dup->execute([$ref, $id]);
+            if ($dup->fetchColumn()) throw new RuntimeException('This dairy milk transfer reference was already received into Production.');
+            $toMove = round($accepted + $quarantined, 2);
+            if ($toMove > 0) {
+                $milkStore = resolve_warehouse_for_item($rawItem);
+                $issue = store_issue_stock($milkStore, $rawItem, $toMove, 'production', 'pr_milk_receivings', $id);
+                if ((float)$issue['weighted_unit_cost'] > 0) $unitCost = (float)$issue['weighted_unit_cost'];
+            }
+        }
+
+        $acceptedBatch = null;
+        $quarantineBatch = null;
+        if ($accepted > 0) $acceptedBatch = stock_receive((int)$r['production_warehouse_id'], $rawItem, $accepted, 'production_milk_receiving', $r['expiry_date'], 'mr_' . $id, $unitCost);
+        if ($quarantined > 0) $quarantineBatch = stock_receive((int)$r['quarantine_warehouse_id'], $rawItem, $quarantined, 'production_milk_quarantine', $r['expiry_date'], 'mrq_' . $id, $unitCost);
+        $status = $quarantined > 0 ? 'quarantined' : ($accepted > 0 ? 'approved' : 'rejected');
+        $claim = db()->prepare("UPDATE pr_milk_receivings SET accepted_quantity_liters = ?, rejected_quantity_liters = ?, quarantined_quantity_liters = ?, qc_status = ?, quality_notes = ?, rejection_reason = ?, quarantine_reason = ?, verified_by = ?, approved_by = ?, approved_at = NOW(), accepted_stock_batch_id = ?, quarantine_stock_batch_id = ? WHERE id = ? AND qc_status = 'pending'");
+        $claim->execute([$accepted, $rejected, $quarantined, $status, $notes ?: null, $rejectionReason ?: null, $quarantineReason ?: null, (int)current_user()['id'], (int)current_user()['id'], $acceptedBatch, $quarantineBatch, $id]);
+        if ($claim->rowCount() !== 1) throw new RuntimeException('Receiving is already processed.');
+        production_audit('milk_receiving', $id, 'qc_approved', "accepted {$accepted} L; rejected {$rejected} L; quarantine {$quarantined} L");
+        db()->commit();
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
+        throw $e;
+    }
+}
+
+function production_unit_matches(string $given, string $itemUnit): bool
+{
+    $norm = function (string $u): string {
+        $u = strtolower(trim($u));
+        return in_array($u, ['l', 'liter', 'liters', 'litre', 'litres'], true) ? 'liters'
+            : (in_array($u, ['pc', 'pcs', 'piece', 'pieces'], true) ? 'pcs' : $u);
+    };
+    return $norm($given) === $norm($itemUnit);
 }
 
 function production_create_batch(array $data, array $inputs, array $outputs, array $counts = [], array $waste = []): int
 {
     production_require_action('create');
     if (!$inputs || !$outputs) throw new InvalidArgumentException('A batch requires at least one input and one finished output.');
-    $wh=production_location_warehouse(); $uid=(int)current_user()['id']; $code='PRB-'.date('YmdHis').'-'.random_int(100,999);
+    $wh=production_location_warehouse(); $uid=(int)current_user()['id']; $code='PRB-'.date('YmdHis').'-'.strtoupper(bin2hex(random_bytes(3)));
     db()->beginTransaction();
     try {
       db()->prepare("INSERT INTO pr_batches (batch_number,production_warehouse_id,production_started_at,storage_notes,quality_notes,created_by,notes) VALUES (?, ?, ?, ?, ?, ?, ?)")
         ->execute([$code,$wh,$data['production_started_at'] ?? date('Y-m-d H:i:s'),$data['storage_notes'] ?? null,$data['quality_notes'] ?? null,$uid,$data['notes'] ?? null]);
       $id=(int)db()->lastInsertId();
+      $unitLookup = db()->prepare("SELECT unit, name FROM wh_stock_items WHERE id = ?");
+      $checkUnit = function (array $x) use ($unitLookup): void {
+          $unitLookup->execute([(int)$x['stock_item_id']]);
+          $row = $unitLookup->fetch();
+          if (!$row) throw new InvalidArgumentException('Stock item not found for batch line.');
+          if (!production_unit_matches((string)$x['unit'], (string)$row['unit'])) {
+              throw new InvalidArgumentException("Unit mismatch for {$row['name']}: entered '{$x['unit']}' but the item unit is '{$row['unit']}'.");
+          }
+      };
       $i=db()->prepare("INSERT INTO pr_batch_inputs (batch_id,stock_item_id,quantity,unit,input_type) VALUES (?, ?, ?, ?, ?)");
-      foreach($inputs as $x) { if((float)$x['quantity']<=0) throw new InvalidArgumentException('Input quantity must be positive.'); $i->execute([$id,(int)$x['stock_item_id'],(float)$x['quantity'],$x['unit'],$x['input_type']]); }
+      foreach($inputs as $x) { if((float)$x['quantity']<=0) throw new InvalidArgumentException('Input quantity must be positive.'); $checkUnit($x); $i->execute([$id,(int)$x['stock_item_id'],(float)$x['quantity'],$x['unit'],$x['input_type']]); }
       $allocationTotal = array_sum(array_map(fn($x) => (float)($x['allocation_percent'] ?? 0), $outputs));
       if (abs($allocationTotal - 100.0) > 0.01) throw new InvalidArgumentException('Output cost allocation percentages must total 100%.');
       $o=db()->prepare("INSERT INTO pr_batch_outputs (batch_id,stock_item_id,product_type,quantity,unit,expiry_date,storage_location,allocation_percent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
       $outputIds=[];
-      foreach($outputs as $index => $x) { if((float)$x['quantity']<=0) throw new InvalidArgumentException('Output quantity must be positive.'); $o->execute([$id,(int)$x['stock_item_id'],$x['product_type'],(float)$x['quantity'],$x['unit'],$x['expiry_date'] ?? null,$x['storage_location'] ?? null,(float)$x['allocation_percent']]); $outputIds[$index]=(int)db()->lastInsertId(); }
+      foreach($outputs as $index => $x) { if((float)$x['quantity']<=0) throw new InvalidArgumentException('Output quantity must be positive.'); $checkUnit($x); $o->execute([$id,(int)$x['stock_item_id'],$x['product_type'],(float)$x['quantity'],$x['unit'],$x['expiry_date'] ?? null,$x['storage_location'] ?? null,(float)$x['allocation_percent']]); $outputIds[$index]=(int)db()->lastInsertId(); }
       $w=db()->prepare("INSERT INTO pr_batch_waste_byproducts (batch_id,entry_type,description,stock_item_id,quantity,unit,notes) VALUES (?, ?, ?, ?, ?, ?, ?)");
-      foreach($waste as $x) if((float)$x['quantity']>0) $w->execute([$id,$x['entry_type'],$x['description'],$x['stock_item_id'] ?: null,(float)$x['quantity'],$x['unit'],$x['notes'] ?: null]);
+      foreach($waste as $x) if((float)$x['quantity']>0) { if (!empty($x['stock_item_id'])) $checkUnit($x); $w->execute([$id,$x['entry_type'],$x['description'],$x['stock_item_id'] ?: null,(float)$x['quantity'],$x['unit'],$x['notes'] ?: null]); }
       $sizeLookup = db()->prepare("SELECT volume_ml FROM pr_container_sizes WHERE id = ?");
       foreach($counts as $x) { $out=$outputIds[(int)$x['output_index']] ?? 0; $size=(int)$x['container_size_id']; $cups=(int)$x['cup_count']; if(!$out || $size<=0 || $cups<1) continue; $sizeLookup->execute([$size]); $v=(float)($sizeLookup->fetchColumn() ?: 0); if($v<=0) continue; db()->prepare("INSERT INTO pr_batch_container_counts (batch_output_id,container_size_id,cup_count,total_volume_liters) VALUES (?, ?, ?, ?)")->execute([$out,$size,$cups,round($cups*$v/1000,3)]); }
       production_audit('production_batch',$id,'created',$code); db()->commit(); return $id;
@@ -4750,8 +5126,8 @@ function production_approve_batch(int $id): void
     $total=0; $ins=db()->prepare("SELECT * FROM pr_batch_inputs WHERE batch_id=?");$ins->execute([$id]);
     foreach($ins as $x) { $issue=store_issue_stock((int)$b['production_warehouse_id'],(int)$x['stock_item_id'],(float)$x['quantity'],'production','pr_batch',$id); $cost=(float)$issue['total_cost']; db()->prepare("UPDATE pr_batch_inputs SET issued_cost=? WHERE id=?")->execute([$cost,$x['id']]); $total+=$cost; }
     $outs=db()->prepare("SELECT * FROM pr_batch_outputs WHERE batch_id=? FOR UPDATE");$outs->execute([$id]);$outs=$outs->fetchAll();
-    foreach($outs as $x) { $cost=round($total*((float)$x['allocation_percent']/100),2); $unit=(float)$x['quantity']>0 ? $cost/(float)$x['quantity']:0; $batch=stock_receive((int)$b['production_warehouse_id'],(int)$x['stock_item_id'],(float)$x['quantity'],'production_output',$x['expiry_date'],'pr_batch_'.$id,$unit); db()->prepare("UPDATE pr_batch_outputs SET output_cost=?,stock_batch_id=? WHERE id=?")->execute([$cost,$batch,$x['id']]); }
-    $by=db()->prepare("SELECT * FROM pr_batch_waste_byproducts WHERE batch_id=? AND entry_type='byproduct' AND stock_item_id IS NOT NULL");$by->execute([$id]); foreach($by as $x) { $batch=stock_receive((int)$b['production_warehouse_id'],(int)$x['stock_item_id'],(float)$x['quantity'],'production_byproduct',null,'pr_batch_'.$id,0); db()->prepare("UPDATE pr_batch_waste_byproducts SET stock_batch_id=? WHERE id=?")->execute([$batch,$x['id']]); }
+    foreach($outs as $x) { $cost=round($total*((float)$x['allocation_percent']/100),2); $unit=(float)$x['quantity']>0 ? $cost/(float)$x['quantity']:0; $batch=stock_receive(resolve_warehouse_for_item((int)$x['stock_item_id']),(int)$x['stock_item_id'],(float)$x['quantity'],'production_output',$x['expiry_date'],'pr_batch_'.$id,$unit); db()->prepare("UPDATE pr_batch_outputs SET output_cost=?,stock_batch_id=? WHERE id=?")->execute([$cost,$batch,$x['id']]); }
+    $by=db()->prepare("SELECT * FROM pr_batch_waste_byproducts WHERE batch_id=? AND entry_type='byproduct' AND stock_item_id IS NOT NULL");$by->execute([$id]); foreach($by as $x) { $batch=stock_receive(resolve_warehouse_for_item((int)$x['stock_item_id']),(int)$x['stock_item_id'],(float)$x['quantity'],'production_byproduct',null,'pr_batch_'.$id,0); db()->prepare("UPDATE pr_batch_waste_byproducts SET stock_batch_id=? WHERE id=?")->execute([$batch,$x['id']]); }
     db()->prepare("UPDATE pr_batches SET status='approved',approved_by=?,approved_at=NOW(),locked_at=NOW(),production_completed_at=NOW(),total_input_cost=?,total_output_cost=? WHERE id=?")->execute([$uid,$total,$total,$id]); production_audit('production_batch',$id,'approved_and_posted',"input cost {$total}"); db()->commit();
   } catch(Throwable $e) { if(db()->inTransaction())db()->rollBack(); throw $e; }
 }
@@ -4934,7 +5310,7 @@ function smart_get_feed_depletion_forecast(): array
         $stock = (float)$f['total_kg'];
 
         // Check for manual override from admin/storekeeper
-        $override = db()->query("SELECT daily_burn_override FROM wh_minimum_stock_rules WHERE stock_item_id = " . (int)$f['id'] . " AND warehouse_id = 1 LIMIT 1")->fetchColumn();
+        $override = db()->query("SELECT daily_burn_override FROM wh_minimum_stock_rules WHERE stock_item_id = " . (int)$f['id'] . " AND warehouse_id = " . resolve_warehouse_for_item((int)$f['id']) . " LIMIT 1")->fetchColumn();
         $isManual = false;
         if ($override !== false && $override !== null && (float)$override > 0) {
             $dailyBurn = (float)$override;
@@ -5714,10 +6090,21 @@ function feed_batch_produce(int $formulaId, float $producedKg, int $targetStockI
     if (!$formula) {
         throw new RuntimeException("Feed formula not found.");
     }
+    if (isset($formula['is_active']) && !(int)$formula['is_active']) {
+        throw new RuntimeException("This feed formula is inactive and cannot be produced.");
+    }
+    $targetSku = (string)(db()->query("SELECT sku FROM wh_stock_items WHERE id = " . (int)$targetStockItemId)->fetchColumn() ?: '');
+    if (!str_starts_with($targetSku, 'FEED-')) {
+        throw new InvalidArgumentException("Finished feed target must be a FEED-* stock item.");
+    }
 
     $ingredients = db()->query("SELECT * FROM feed_formula_ingredients WHERE formula_id = " . (int)$formulaId)->fetchAll();
     if (empty($ingredients)) {
         throw new RuntimeException("Formula has no ingredients configured.");
+    }
+    $pctSum = array_sum(array_map(fn($i) => (float)$i['percentage'], $ingredients));
+    if (abs($pctSum - 100.0) > 0.01) {
+        throw new RuntimeException("Formula ingredient percentages must sum to 100% (current: {$pctSum}%).");
     }
 
     $ownsTx = false;
@@ -5728,8 +6115,8 @@ function feed_batch_produce(int $formulaId, float $producedKg, int $targetStockI
 
     try {
         $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
-        $feedWarehouseId = (int)(db()->query("SELECT id FROM wh_warehouses WHERE product_class = 'feed' ORDER BY id ASC LIMIT 1")->fetchColumn() ?: 1);
-        $batchCode = 'FEED-B-' . date('Ymd') . '-' . rand(1000, 9999);
+        $feedWarehouseId = resolve_warehouse_for_item($targetStockItemId);
+        $batchCode = 'FEED-B-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(3)));
 
         $stmt = db()->prepare(
             "INSERT INTO feed_production_batches (batch_code, formula_id, target_stock_item_id, planned_quantity_kg, produced_quantity_kg, produced_by, production_date, status, notes)
@@ -5749,8 +6136,12 @@ function feed_batch_produce(int $formulaId, float $producedKg, int $targetStockI
             $pct = (float)$ing['percentage'] / 100.0;
             $requiredQty = round($producedKg * $pct, 2);
 
-            // Deduct from the Feed Store FIFO batches (was hardcoded warehouse 1 = Milk Cold Store)
-            $issueRes = store_issue_stock($feedWarehouseId, $itemId, $requiredQty, 'feed_production', 'feed_batch_ingredient', $batchId);
+            if ($requiredQty < 0.01) {
+                $ingInsert->execute([$batchId, $itemId, $requiredQty, 0, 0, 0]);
+                continue;
+            }
+            // Deduct from the ingredient's resolved store (Feed Store) FIFO batches
+            $issueRes = store_issue_stock(resolve_warehouse_for_item($itemId), $itemId, $requiredQty, 'feed_production', 'feed_batch_ingredient', $batchId);
             $weightedCost = (float)$issueRes['weighted_unit_cost'];
             $lineCost = (float)$issueRes['total_cost'];
             $totalRawCost += $lineCost;
@@ -5802,7 +6193,7 @@ function vet_treatment_administer(string $subjectType, int $subjectId, string $d
                 'fish_stock' => 'fish',
                 default => 'veterinary'
             };
-            $issueRes = store_issue_stock(1, $medicationStockItemId, $dosageQty, $unitTag, 'vet_treatment', $subjectId);
+            $issueRes = store_issue_stock(resolve_warehouse_for_item($medicationStockItemId), $medicationStockItemId, $dosageQty, $unitTag, 'vet_treatment', $subjectId);
             $treatmentCost = (float)$issueRes['total_cost'];
         }
 

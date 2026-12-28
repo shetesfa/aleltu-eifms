@@ -8,11 +8,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_feed_burn'])) {
     $itemId = (int)$_POST['stock_item_id'];
     $burn = trim($_POST['daily_burn'] ?? '') !== '' ? max(0.1, (float)$_POST['daily_burn']) : null;
     
-    $exists = db()->query("SELECT id FROM wh_minimum_stock_rules WHERE stock_item_id = {$itemId} AND warehouse_id = 1")->fetchColumn();
+    $whId = resolve_warehouse_for_item($itemId);
+    $exists = db()->query("SELECT id FROM wh_minimum_stock_rules WHERE stock_item_id = {$itemId} AND warehouse_id = {$whId}")->fetchColumn();
     if ($exists) {
-        db()->prepare("UPDATE wh_minimum_stock_rules SET daily_burn_override = ? WHERE stock_item_id = ? AND warehouse_id = 1")->execute([$burn, $itemId]);
+        db()->prepare("UPDATE wh_minimum_stock_rules SET daily_burn_override = ? WHERE stock_item_id = ? AND warehouse_id = ?")->execute([$burn, $itemId, $whId]);
     } else {
-        db()->prepare("INSERT INTO wh_minimum_stock_rules (warehouse_id, stock_item_id, minimum_threshold, daily_burn_override) VALUES (1, ?, 10.00, ?)")->execute([$itemId, $burn]);
+        db()->prepare("INSERT INTO wh_minimum_stock_rules (warehouse_id, stock_item_id, minimum_threshold, daily_burn_override) VALUES (?, ?, 10.00, ?)")->execute([$whId, $itemId, $burn]);
     }
     flash(current_locale() === 'am' ? '✓ የመኖ ዕለታዊ ፍጆታ መጠን ተስተካክሏል።' : 'Daily feed burn rate updated successfully.');
     header('Location: ' . BASE_URL . '/modules/warehouse/dashboard.php');
@@ -32,11 +33,10 @@ $pendingRequisitions = (int) db()->query("SELECT COUNT(*) FROM dept_material_req
 
 // Low stock items count
 $lowStockRows = db()->query(
-    "SELECT i.id, COALESCE(SUM(b.quantity_on_hand), 0) AS cur_stock, COALESCE(MAX(r.minimum_threshold), 10.0) AS min_lim
+    "SELECT i.id, COALESCE(b.cur_stock, 0) AS cur_stock, COALESCE(r.minimum_threshold, 10.0) AS min_lim
      FROM wh_stock_items i
-     LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.warehouse_id = 1 AND b.quantity_on_hand > 0
-     LEFT JOIN wh_minimum_stock_rules r ON r.stock_item_id = i.id AND r.warehouse_id = 1
-     GROUP BY i.id"
+     LEFT JOIN (SELECT stock_item_id, SUM(quantity_on_hand) AS cur_stock FROM wh_stock_batches GROUP BY stock_item_id) b ON b.stock_item_id = i.id
+     LEFT JOIN (SELECT stock_item_id, MAX(minimum_threshold) AS minimum_threshold FROM wh_minimum_stock_rules GROUP BY stock_item_id) r ON r.stock_item_id = i.id"
 )->fetchAll();
 $lowStockCount = 0;
 foreach ($lowStockRows as $ls) {

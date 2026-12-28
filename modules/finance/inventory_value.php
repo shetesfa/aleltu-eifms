@@ -165,7 +165,9 @@ $itemsWithValue = count(array_filter($data['by_item'], fn($x) => (float)$x['tota
                                 <?= number_format($totalVal, 2) ?> ETB
                             </td>
                             <td style="text-align:center">
-                                <?php if ($totalVal > 0): ?>
+                                <?php if (!empty($row['unpriced_qty']) && (float)$row['unpriced_qty'] > 0): ?>
+                                    <span class="badge dry" style="font-size:11px" title="Unpriced quantity carried at zero cost">⚠️ <?= number_format((float)$row['unpriced_qty'], 2) ?> <?= h($row['unit'] ?? '') ?> ዋጋ የሌለው</span>
+                                <?php elseif ($totalVal > 0): ?>
                                     <span class="badge milking" style="font-size:11px">✓ ዋጋ ያለው</span>
                                 <?php else: ?>
                                     <span class="badge dry" style="font-size:11px">⏳ ዋጋ ይጠብቃል</span>

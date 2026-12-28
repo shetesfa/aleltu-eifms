@@ -8,12 +8,12 @@ $category = trim($_GET['category'] ?? '');
 $partition = trim($_GET['partition'] ?? '');
 $statusFilter = trim($_GET['status'] ?? '');
 
-$sql = "SELECT i.*, 
-               COALESCE(SUM(b.quantity_on_hand), 0) AS current_stock,
+$sql = "SELECT i.*,
+               COALESCE(b.current_stock, 0) AS current_stock,
                r.minimum_threshold
         FROM wh_stock_items i
-        LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.warehouse_id = 1 AND b.quantity_on_hand > 0
-        LEFT JOIN wh_minimum_stock_rules r ON r.stock_item_id = i.id AND r.warehouse_id = 1
+        LEFT JOIN (SELECT stock_item_id, SUM(quantity_on_hand) AS current_stock FROM wh_stock_batches GROUP BY stock_item_id) b ON b.stock_item_id = i.id
+        LEFT JOIN (SELECT stock_item_id, MAX(minimum_threshold) AS minimum_threshold FROM wh_minimum_stock_rules GROUP BY stock_item_id) r ON r.stock_item_id = i.id
         WHERE 1=1";
 $params = [];
 
@@ -33,11 +33,17 @@ if ($partition !== '' && in_array($partition, ['finished_products', 'feed_nutrit
     $params[] = $partition;
 }
 
-$sql .= " GROUP BY i.id ORDER BY i.partition_code ASC, i.name ASC";
+$sql .= " ORDER BY i.partition_code ASC, i.name ASC";
 
 $stmt = db()->prepare($sql);
 $stmt->execute($params);
 $items = $stmt->fetchAll();
+
+// Per-warehouse breakdown for every item (multi-store view).
+$whBreakdown = [];
+foreach (db()->query("SELECT b.stock_item_id, w.name AS warehouse_name, SUM(b.quantity_on_hand) AS qty FROM wh_stock_batches b JOIN wh_warehouses w ON w.id = b.warehouse_id GROUP BY b.stock_item_id, w.id, w.name HAVING qty <> 0 ORDER BY w.name") as $br) {
+    $whBreakdown[(int)$br['stock_item_id']][] = $br['warehouse_name'] . ': ' . number_format((float)$br['qty'], 2);
+}
 
 // Partition counts and KPIs
 $partitionStats = [
@@ -96,6 +102,7 @@ if (($_GET['export'] ?? '') === 'csv') {
             'SKU' => $f['sku'],
             'Category' => $f['product_class'],
             'Current Stock' => $f['current_stock'],
+            'By Warehouse' => implode('; ', $whBreakdown[(int)$f['id']] ?? []),
             'Unit' => $f['unit'],
             'Min Threshold' => $f['effective_min'],
             'Status' => $f['calculated_status']
@@ -264,6 +271,7 @@ require_once __DIR__ . '/../../includes/header.php';
                         <strong style="font-size:16px;color:<?= $stockVal > 0 ? '#1b5e20' : '#b3261e' ?>">
                             <?= number_format($stockVal, 2) ?> <?= h($r['unit']) ?>
                         </strong>
+                        <?php if (!empty($whBreakdown[(int)$r['id']])): ?><br><small class="text-muted"><?= h(implode(' · ', $whBreakdown[(int)$r['id']])) ?></small><?php endif; ?>
                     </td>
                     <td class="text-muted"><?= number_format($r['effective_min'], 2) ?> <?= h($r['unit']) ?></td>
                     <td><?= $statusBadge ?></td>

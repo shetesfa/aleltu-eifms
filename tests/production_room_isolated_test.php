@@ -9,12 +9,14 @@ function ok(bool $condition, string $message): void { if (!$condition) throw new
 function as_user(int $id, string $role): void { $_SESSION['user'] = ['id' => $id, 'role' => $role]; }
 
 $pdo = db();
-$raw = (int)$pdo->query("SELECT id FROM wh_stock_items WHERE sku='TEST-RAW-MILK'")->fetchColumn();
+$raw = (int)$pdo->query("SELECT id FROM wh_stock_items WHERE sku='MILK-RAW'")->fetchColumn();
 $ingredient = (int)$pdo->query("SELECT id FROM wh_stock_items WHERE sku='TEST-CULTURE'")->fetchColumn();
 $yogurt = (int)$pdo->query("SELECT id FROM wh_stock_items WHERE sku='TEST-YOGURT'")->fetchColumn();
 $cheese = (int)$pdo->query("SELECT id FROM wh_stock_items WHERE sku='TEST-CHEESE'")->fetchColumn();
 $prod = production_location_warehouse();
 
+// Farm milk already sits in the Milk Cold Store; QC approval moves it.
+stock_receive(1, $raw, 10, 'dairy', null, 'test', 0);
 $receiving = production_create_milk_receiving(['source_type'=>'farm_transfer','physical_quantity_liters'=>10,'source_reference'=>'TEST-FARM-1']);
 as_user(2, 'production_verifier');
 production_approve_milk_receiving($receiving, 10, 0, 0, 'passed');
@@ -36,7 +38,7 @@ try { production_approve_batch($batch); throw new RuntimeException('operator app
 as_user(3, 'production_manager'); production_approve_batch($batch);
 ok(abs(stock_current($prod,$raw)-5)<.01, 'approved batch consumes raw milk once');
 ok(abs(stock_current($prod,$ingredient))<.01, 'approved batch consumes ingredient once');
-ok(abs(stock_current($prod,$yogurt)-2)<.01 && abs(stock_current($prod,$cheese)-1)<.01, 'approved batch posts multiple finished outputs once');
+ok(abs(stock_current(1,$yogurt)-2)<.01 && abs(stock_current(1,$cheese)-1)<.01, 'approved batch posts finished outputs to their resolved (milk) store once');
 ok($pdo->query("SELECT status FROM pr_batches WHERE id={$batch}")->fetchColumn()==='approved', 'batch locks as approved');
 try { production_approve_batch($batch); throw new RuntimeException('duplicate batch approval was allowed'); } catch (RuntimeException $e) { ok(str_contains($e->getMessage(), 'verified'), 'duplicate batch posting is prevented'); }
 

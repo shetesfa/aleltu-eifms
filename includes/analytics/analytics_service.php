@@ -401,17 +401,20 @@ function an_collect(PDO $pdo, string $from, string $to): array
         an_dq($dq, 'ledger_expense_without_voucher', 'info', $unit, (int)$r['n'], $c);
     }
 
-    // D5 write-offs (decrease adjustments), valued at the batch cost when known
+    // D5 write-offs: ONLY approved decrease adjustments, dated by
+    // approved_at, valued at the adjustment movement's recorded cost.
     $st = $pdo->prepare(
-        "SELECT DATE(a.created_at) AS dt,
+        "SELECT DATE(a.approved_at) AS dt,
                 COALESCE(m.business_unit, 'shared') AS bu,
-                SUM(ROUND(a.quantity * COALESCE(b.unit_cost, 0), 2)) AS val,
-                SUM(COALESCE(b.unit_cost, 0) = 0) AS unpriced_n
+                SUM(ROUND(ABS(mv.quantity) * COALESCE(mv.unit_cost, 0), 2)) AS val,
+                SUM(COALESCE(mv.unit_cost, 0) = 0) AS unpriced_n
            FROM wh_stock_adjustments a
-           LEFT JOIN wh_stock_batches b ON b.id = a.stock_batch_id
-           LEFT JOIN wh_stock_items i ON i.id = b.stock_item_id
-           LEFT JOIN rpt_item_unit_map m ON m.stock_item_id = i.id
-          WHERE a.adjustment_type = 'decrease' AND a.created_at >= :f AND a.created_at < :t
+           JOIN wh_stock_movements mv
+             ON mv.reference_type = 'wh_stock_adjustments' AND mv.reference_id = a.id
+            AND mv.movement_type = 'adjustment' AND mv.quantity < 0
+           LEFT JOIN rpt_item_unit_map m ON m.stock_item_id = a.stock_item_id
+          WHERE a.adjustment_type = 'decrease' AND a.status = 'approved'
+            AND a.approved_at >= :f AND a.approved_at < :t
           GROUP BY dt, bu"
     );
     $st->execute([':f' => $from, ':t' => $next]);
@@ -423,19 +426,18 @@ function an_collect(PDO $pdo, string $from, string $to): array
         an_dq($dq, 'writeoff_unpriced', 'warn', $unit, (int)$r['unpriced_n']);
     }
 
-    // Also attribute inventory write-downs from wh_stock_movements (movement_type = 'adjustment' and quantity < 0)
+    // Legacy adjustment movements with no adjustment record behind them,
+    // valued at the movement's own cost (never double-counted with D5 above).
     $stMov = $pdo->prepare(
         "SELECT DATE(m.created_at) AS dt,
                 COALESCE(u.business_unit, 'shared') AS bu,
-                SUM(ROUND(ABS(m.quantity) * COALESCE(b.unit_cost, 0), 2)) AS val,
-                SUM(COALESCE(b.unit_cost, 0) = 0) AS unpriced_n
+                SUM(ROUND(ABS(m.quantity) * COALESCE(m.unit_cost, 0), 2)) AS val,
+                SUM(COALESCE(m.unit_cost, 0) = 0) AS unpriced_n
            FROM wh_stock_movements m
-           LEFT JOIN wh_stock_batches b ON b.id = m.stock_batch_id
-           LEFT JOIN wh_stock_items i ON i.id = m.stock_item_id
-           LEFT JOIN rpt_item_unit_map u ON u.stock_item_id = i.id
+           LEFT JOIN rpt_item_unit_map u ON u.stock_item_id = m.stock_item_id
           WHERE m.movement_type = 'adjustment' AND m.quantity < 0
             AND m.created_at >= :f AND m.created_at < :t
-            AND NOT EXISTS (SELECT 1 FROM wh_stock_adjustments a WHERE a.stock_batch_id = m.stock_batch_id AND DATE(a.created_at) = DATE(m.created_at))
+            AND (m.reference_type IS NULL OR m.reference_type <> 'wh_stock_adjustments')
           GROUP BY dt, bu"
     );
     $stMov->execute([':f' => $from, ':t' => $next]);
@@ -449,7 +451,6 @@ function an_collect(PDO $pdo, string $from, string $to): array
         }
     }
 
-    
     /* ---------- E. PHYSICAL PRODUCTION ---------- */
     $st = $pdo->prepare(
         "SELECT s.session_date AS dt, SUM(e.yield_liters) AS l,

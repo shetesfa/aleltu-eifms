@@ -22,7 +22,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $calfLiters = (float) ($_POST['calf_liters'] ?? 0.0);
             $otherLiters = 0.0;
             $notes = trim($_POST['close_notes'] ?? '');
-            milking_close_and_transfer($sessionId, 1, 1, $calfLiters, $otherLiters, $notes);
+            $milkItemId = (int)(db()->query("SELECT id FROM wh_stock_items WHERE sku = 'MILK-RAW' LIMIT 1")->fetchColumn() ?: 0);
+            milking_close_and_transfer($sessionId, resolve_warehouse_for_item($milkItemId), $milkItemId, $calfLiters, $otherLiters, $notes);
             flash(current_locale() === 'am' ? '✓ የወተት ምርቱ (ጥጃ የጠጣው ተቀንሶ) በተሳካ ሁኔታ ወደ መጋዘን ተልኳል!' : 'Session closed and net milk transferred to Warehouse.');
         } else {
             // Guard against future dates

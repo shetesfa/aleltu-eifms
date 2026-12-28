@@ -25,12 +25,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'እባክዎ ተቀባይ የስራ ክፍል ይምረጡ።' : 'Target department is required.');
             }
 
-            warehouse_direct_issue_to_dept(1, $itemId, $qty, $deptId, $note, $currentUser['id']);
+            warehouse_direct_issue_to_dept(resolve_warehouse_for_item($itemId), $itemId, $qty, $deptId, $note, $currentUser['id']);
             flash(current_locale() === 'am' ? "✓ {$qty} መጠን በቀጥታ ወደ ክፍሉ ተልኳል! የክፍሉ ኃላፊ ሲመጣ በሲስተሙ አጽድቆ ይረከባል።" : "Stock issued directly to department. Pending department manager confirmation.");
         } elseif ($issueMethod === 'fulfill_req') {
             // Method 2: Fulfill existing department requisition request
             $reqId = (int) $_POST['request_id'];
-            dept_material_request_fulfill($reqId, 1, $currentUser['id']);
+            $reqItem = db()->prepare("SELECT stock_item_id FROM dept_material_requests WHERE id = ?");
+            $reqItem->execute([$reqId]);
+            dept_material_request_fulfill($reqId, resolve_warehouse_for_item((int)$reqItem->fetchColumn()), $currentUser['id']);
             flash(current_locale() === 'am' ? '✓ የክፍሉ የዕቃ ጥያቄ ተሞልቶ እቃው ወጪ ሆኗል!' : 'Material request fulfilled and issued.');
         } else {
             // General internal issue
@@ -42,12 +44,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($qty <= 0) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የወጪው መጠን ከ 0 በላይ መሆን አለበት።' : 'Quantity must be greater than zero.');
             }
-            $avail = stock_current(1, $itemId);
+            $whId = resolve_warehouse_for_item($itemId);
+            $avail = stock_available_for_issue($whId, $itemId);
             if ($qty > $avail) {
                 throw new RuntimeException(current_locale() === 'am' ? "ያለዎት ክምችት {$avail} ብቻ ስለሆነ {$qty} ወጪ ማድረግ አይቻልም።" : "Cannot issue {$qty}; only {$avail} available.");
             }
 
-            stock_issue(1, $itemId, $qty, $dest);
+            stock_issue($whId, $itemId, $qty, $dest);
             flash(current_locale() === 'am' ? "✓ {$qty} መጠን ወጪ ሆኖ ተመዝግቧል።" : 'Stock successfully issued.');
         }
         header('Location: ' . BASE_URL . '/modules/warehouse/issue.php');
@@ -59,12 +62,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 require_once __DIR__ . '/../../includes/header.php';
 
-$items = db()->query(
-    "SELECT i.id, i.name, i.sku, i.unit, COALESCE(SUM(b.quantity_on_hand), 0) AS current_stock
-     FROM wh_stock_items i
-     LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.warehouse_id = 1 AND b.quantity_on_hand > 0
-     GROUP BY i.id ORDER BY i.name"
-)->fetchAll();
+$items = db()->query("SELECT id, name, sku, unit FROM wh_stock_items ORDER BY name")->fetchAll();
+foreach ($items as &$it) {
+    // Available in the item's own resolved store (what an issue can take).
+    $it['current_stock'] = stock_available_for_issue(resolve_warehouse_for_item((int)$it['id']), (int)$it['id']);
+}
+unset($it);
 
 // Departments for direct issue
 $departments = db()->query(
@@ -78,7 +81,7 @@ $pendingReqs = db()->query(
      JOIN wh_stock_items i ON i.id = r.stock_item_id
      JOIN departments d ON d.id = r.department_id
      JOIN users u ON u.id = r.requested_by
-     WHERE r.status = 'pending'
+     WHERE r.status IN ('pending', 'partially_issued', 'shortage_purchase_raised')
      ORDER BY r.created_at ASC"
 )->fetchAll();
 

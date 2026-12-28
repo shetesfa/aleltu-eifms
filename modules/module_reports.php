@@ -90,7 +90,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    WHERE s.session_date BETWEEN ? AND ? 
                                    ORDER BY s.session_date DESC, c.tag_number");
             $rows->execute([$from, $to]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'distribution':
@@ -105,18 +105,19 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    WHERE (DATE(d.created_at) BETWEEN ? AND ? OR DATE(d.dispatched_at) BETWEEN ? AND ?)
                                    ORDER BY d.id DESC");
             $rows->execute([$from, $to, $from, $to]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'warehouse':
-            fputcsv($out, ['Item Name', 'SKU', 'Class', 'Unit', 'Current Stock On Hand']);
-            $rows = db()->prepare("SELECT i.name, i.sku, i.product_class, i.unit, COALESCE(SUM(b.quantity_on_hand), 0) AS cur_stock
+            fputcsv($out, ['Item Name', 'SKU', 'Class', 'Unit', 'Warehouse', 'Current Stock On Hand']);
+            $rows = db()->prepare("SELECT i.name, i.sku, i.product_class, i.unit, COALESCE(w.name, '—') AS warehouse_name, COALESCE(SUM(b.quantity_on_hand), 0) AS cur_stock
                                    FROM wh_stock_items i
-                                   LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.warehouse_id = 1 AND b.quantity_on_hand > 0
-                                   GROUP BY i.id
-                                   ORDER BY i.name ASC");
+                                   LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id
+                                   LEFT JOIN wh_warehouses w ON w.id = b.warehouse_id
+                                   GROUP BY i.id, w.id, w.name
+                                   ORDER BY i.name ASC, w.name ASC");
             $rows->execute();
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'payroll':
@@ -130,7 +131,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    WHERE r.period_start <= ? AND r.period_end >= ? 
                                    ORDER BY r.id DESC, e.full_name");
             $rows->execute([$to, $from]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'employees':
@@ -146,7 +147,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    GROUP BY e.id 
                                    ORDER BY e.full_name");
             $rows->execute([$from, $to]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'poultry':
@@ -158,7 +159,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    WHERE ec.collection_date BETWEEN ? AND ? 
                                    ORDER BY ec.collection_date DESC");
             $rows->execute([$from, $to]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'fish':
@@ -170,7 +171,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    WHERE hr.harvest_date BETWEEN ? AND ? 
                                    ORDER BY hr.harvest_date DESC");
             $rows->execute([$from, $to]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'feed':
@@ -183,7 +184,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    WHERE h.harvest_date BETWEEN ? AND ?
                                    ORDER BY h.harvest_date DESC");
             $rows->execute([$from, $to]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'vet':
@@ -195,7 +196,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    WHERE r.record_date BETWEEN ? AND ?
                                    ORDER BY r.record_date DESC");
             $rows->execute([$from, $to]);
-            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, $r);
+            foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
     }
     fclose($out);
@@ -387,15 +388,20 @@ elseif ($mod === 'distribution'):
 <?php
 // ---- 3. WAREHOUSE REPORT ----
 elseif ($mod === 'warehouse'):
-    $stmt = db()->prepare("SELECT i.*, COALESCE(SUM(b.quantity_on_hand), 0) AS cur_stock,
-                                  COALESCE(MAX(r.minimum_threshold), 10.0) AS min_lim
+    // All warehouses (multi-store): aggregate batches and rules separately
+    // so neither join can double-count the other.
+    $stmt = db()->prepare("SELECT i.*, COALESCE(b.cur_stock, 0) AS cur_stock,
+                                  COALESCE(r.minimum_threshold, 10.0) AS min_lim
                            FROM wh_stock_items i
-                           LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.warehouse_id = 1 AND b.quantity_on_hand > 0
-                           LEFT JOIN wh_minimum_stock_rules r ON r.stock_item_id = i.id AND r.warehouse_id = 1
-                           GROUP BY i.id
+                           LEFT JOIN (SELECT stock_item_id, SUM(quantity_on_hand) AS cur_stock FROM wh_stock_batches GROUP BY stock_item_id) b ON b.stock_item_id = i.id
+                           LEFT JOIN (SELECT stock_item_id, MAX(minimum_threshold) AS minimum_threshold FROM wh_minimum_stock_rules GROUP BY stock_item_id) r ON r.stock_item_id = i.id
                            ORDER BY i.product_class ASC, i.name ASC");
     $stmt->execute();
     $stockRows = $stmt->fetchAll();
+    $whBreakdown = [];
+    foreach (db()->query("SELECT b.stock_item_id, w.name AS warehouse_name, SUM(b.quantity_on_hand) AS qty FROM wh_stock_batches b JOIN wh_warehouses w ON w.id = b.warehouse_id GROUP BY b.stock_item_id, w.id, w.name HAVING qty <> 0 ORDER BY w.name") as $br) {
+        $whBreakdown[(int)$br['stock_item_id']][] = $br['warehouse_name'] . ': ' . number_format((float)$br['qty'], 2);
+    }
 
     $totalItems = count($stockRows);
     $lowStockCount = count(array_filter($stockRows, fn($r) => (float)$r['cur_stock'] < (float)$r['min_lim']));
@@ -423,7 +429,7 @@ elseif ($mod === 'warehouse'):
                 <td><strong><?= h($r['name']) ?></strong></td>
                 <td><span class="badge dry"><?= h(ucfirst($r['product_class'])) ?></span></td>
                 <td><?= h($r['unit']) ?></td>
-                <td><strong style="color:<?= $isLow ? '#b3261e' : '#2e7d32' ?>"><?= number_format($r['cur_stock'], 2) ?> <?= h($r['unit']) ?></strong></td>
+                <td><strong style="color:<?= $isLow ? '#b3261e' : '#2e7d32' ?>"><?= number_format($r['cur_stock'], 2) ?> <?= h($r['unit']) ?></strong><?php if (!empty($whBreakdown[(int)$r['id']])): ?><br><small class="text-muted"><?= h(implode(' · ', $whBreakdown[(int)$r['id']])) ?></small><?php endif; ?></td>
                 <td><?= number_format($r['min_lim'], 1) ?> <?= h($r['unit']) ?></td>
                 <td><?= $isLow ? '<span class="badge sold">⚠️ Low Stock</span>' : '<span class="badge milking">✓ Healthy</span>' ?></td>
             </tr>

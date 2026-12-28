@@ -10,10 +10,9 @@ $preselectedItemId = (int) ($_GET['item_id'] ?? 0);
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
-        $warehouseId = 1; // 1 Unified Main Central Warehouse
-
         if (isset($_POST['request_adjustment'])) {
             $itemId = (int) $_POST['stock_item_id'];
+            $warehouseId = resolve_warehouse_for_item($itemId);
             $type = $_POST['adjustment_type'] ?? 'increase';
             $quantity = (float) $_POST['quantity'];
             $reason = trim($_POST['reason'] ?? '');
@@ -58,12 +57,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 require_once __DIR__ . '/../../includes/header.php';
 
-$items = db()->query(
-    "SELECT i.id, i.name, i.sku, i.unit, COALESCE(SUM(b.quantity_on_hand), 0) AS current_stock
-     FROM wh_stock_items i
-     LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.warehouse_id = 1 AND b.quantity_on_hand > 0
-     GROUP BY i.id ORDER BY i.name"
-)->fetchAll();
+$items = db()->query("SELECT id, name, sku, unit FROM wh_stock_items ORDER BY name")->fetchAll();
+foreach ($items as &$it) {
+    $it['current_stock'] = stock_current(resolve_warehouse_for_item((int)$it['id']), (int)$it['id']);
+}
+unset($it);
 
 // Pending adjustments for manager review
 $pendingAdjustments = db()->query(

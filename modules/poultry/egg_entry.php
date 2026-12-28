@@ -67,10 +67,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             require_role(['super_admin', 'general_manager', 'poultry_manager']);
             // BR-P02 (Option B): Daily aggregated transfer to warehouse (matching Dairy flow)
             $transferDate = trim($_POST['transfer_date'] ?? $selectedDate);
-            $warehouseId  = (int)($_POST['warehouse_id'] ?? 1);
             $notes        = trim($_POST['notes'] ?? '');
 
-            $res = poultry_daily_egg_transfer($transferDate, $warehouseId, $notes);
+            // Egg Store is resolved on the server; no warehouse choice.
+            $res = poultry_daily_egg_transfer($transferDate, 0, $notes);
             flash(
                 current_locale() === 'am'
                     ? "✓ የዕለቱ {$res['total_whole']} ጤናማ ዕንቁላሎች በተሳካ ሁኔታ ወደ መጋዘን ተላልፈዋል! (የመላኪያ ኮድ፦ {$res['dispatch_code']})"
@@ -93,9 +93,6 @@ $flocks = db()->query(
      JOIN poultry_houses ph ON ph.id = f.poultry_house_id
      WHERE f.status = 'active' ORDER BY ph.name, f.breed"
 )->fetchAll();
-
-// Active Warehouses for transfer dropdown
-$warehouses = db()->query("SELECT id, name FROM wh_warehouses ORDER BY (name = 'Egg Store') DESC, id ASC")->fetchAll();
 
 // Date status and entries
 $eggStatus = poultry_daily_egg_status($selectedDate);
@@ -259,14 +256,7 @@ $dayEntries = $dayEntries->fetchAll();
                 <input type="hidden" name="transfer_to_store" value="1">
                 <input type="hidden" name="transfer_date" value="<?= h($selectedDate) ?>">
 
-                <div class="form-group">
-                    <label><?= current_locale()==='am'?'ተቀባይ መጋዘን *':'Receiving Warehouse *' ?></label>
-                    <select name="warehouse_id" required style="width:100%">
-                        <?php foreach ($warehouses as $w): ?>
-                        <option value="<?= (int)$w['id'] ?>"><?= h($w['name']) ?></option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
+                
 
                 <div class="form-group">
                     <label><?= current_locale()==='am'?'የማስተላለፊያ ማስታወሻ (አማራጭ)':'Transfer Notes (Optional)' ?></label>

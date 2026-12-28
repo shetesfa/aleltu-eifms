@@ -36,6 +36,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             log_activity('warehouse', 'create', 'fin_purchase_requests', (int)$reqId, "Warehouse direct purchase request for item #{$stockItemId} qty {$quantity}");
             flash(current_locale() === 'am' ? '✓ የግዢ ጥያቄው በቀጥታ ወደ ፋይናንስና ስራ አስኪያጅ ተልኳል!' : 'Purchase request sent directly to Finance.');
         } elseif (isset($_POST['receive_po'])) {
+            if (!has_role(['warehouse_keeper', 'general_manager', 'super_admin'])) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ዕቃ መረከብ የሚችለው የመጋዘን ኃላፊ፣ GM ወይም Super Admin ብቻ ነው።' : 'Only the warehouse keeper, GM or Super Admin can receive goods.');
+            }
             $poId = (int) $_POST['receive_po'];
             $po = db()->query("SELECT stock_item_id FROM fin_purchase_orders WHERE id = " . $poId)->fetch();
             if (!$po) {
@@ -56,13 +59,21 @@ require_once __DIR__ . '/../../includes/header.php';
 // Fetch stock items with their current quantity & reorder level
 $stockItems = db()->query(
     "SELECT i.id, i.name, i.sku, i.unit, i.product_class,
-            COALESCE(MAX(r.minimum_threshold), 10.0) AS reorder_level,
-            COALESCE(SUM(b.quantity_on_hand), 0) AS current_stock
+            COALESCE(r.minimum_threshold, 10.0) AS reorder_level,
+            COALESCE(b.current_stock, 0) AS current_stock
      FROM wh_stock_items i
-     LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.quantity_on_hand > 0
-     LEFT JOIN wh_minimum_stock_rules r ON r.stock_item_id = i.id AND r.warehouse_id = 1
-     GROUP BY i.id
-     ORDER BY (COALESCE(SUM(b.quantity_on_hand), 0) <= COALESCE(MAX(r.minimum_threshold), 10.0)) DESC, i.name ASC"
+     LEFT JOIN (SELECT stock_item_id, SUM(quantity_on_hand) AS current_stock FROM wh_stock_batches GROUP BY stock_item_id) b ON b.stock_item_id = i.id
+     LEFT JOIN (SELECT stock_item_id, MAX(minimum_threshold) AS minimum_threshold FROM wh_minimum_stock_rules GROUP BY stock_item_id) r ON r.stock_item_id = i.id
+     ORDER BY (COALESCE(b.current_stock, 0) < COALESCE(r.minimum_threshold, 10.0)) DESC, i.name ASC"
+)->fetchAll();
+
+// Approved POs awaiting physical receipt by the warehouse keeper.
+$receivablePOs = db()->query(
+    "SELECT po.id, po.supplier_name, po.quantity, po.unit_price, po.total_amount, po.status, i.name AS item_name, i.unit
+     FROM fin_purchase_orders po
+     JOIN wh_stock_items i ON i.id = po.stock_item_id
+     WHERE po.status IN ('approved', 'sent', 'pending_receipt')
+     ORDER BY po.id ASC"
 )->fetchAll();
 
 // Fetch direct purchase requests
@@ -78,7 +89,7 @@ $requests = db()->query(
 // Count low stock items
 $lowStockCount = 0;
 foreach ($stockItems as $si) {
-    if ((float)$si['current_stock'] <= (float)$si['reorder_level']) {
+    if ((float)$si['current_stock'] < (float)$si['reorder_level']) {
         $lowStockCount++;
     }
 }
@@ -136,7 +147,7 @@ foreach ($stockItems as $si) {
                 <select name="stock_item_id" id="stockItemSelect" required style="width:100%;padding:8px;font-size:13px" onchange="updateSelectedStockInfo()">
                     <option value="">— <?= current_locale() === 'am' ? 'ዕቃ ይምረጡ' : 'Select Item' ?> —</option>
                     <?php foreach ($stockItems as $item): 
-                        $isLow = (float)$item['current_stock'] <= (float)$item['reorder_level'];
+                        $isLow = (float)$item['current_stock'] < (float)$item['reorder_level'];
                     ?>
                         <option value="<?= (int)$item['id'] ?>" data-stock="<?= (float)$item['current_stock'] ?>" data-unit="<?= h($item['unit']) ?>" data-reorder="<?= (float)$item['reorder_level'] ?>">
                             <?= $isLow ? '⚠️ ' : '✓ ' ?><?= h($item['name']) ?> (ቀሪ፡ <?= number_format((float)$item['current_stock'], 1) ?> <?= h($item['unit']) ?>)
@@ -197,7 +208,7 @@ foreach ($stockItems as $si) {
                         $cur = (float)$si['current_stock'];
                         $reorder = (float)$si['reorder_level'];
                         $isOut = $cur <= 0;
-                        $isLow = !$isOut && ($cur <= $reorder);
+                        $isLow = !$isOut && ($cur < $reorder);
                     ?>
                         <tr style="<?= $isOut ? 'background:#ffebee' : ($isLow ? 'background:#fff8e1' : '') ?>">
                             <td><strong><?= h($si['name']) ?></strong> <small class="text-muted">(<?= h($si['sku']) ?>)</small></td>
@@ -221,6 +232,35 @@ foreach ($stockItems as $si) {
         </div>
     </div>
 </div>
+
+<?php if (!empty($receivablePOs)): ?>
+<div class="card" style="margin-bottom:24px;border-left:5px solid #2e7d32">
+    <h3 style="margin-top:0">📥 <?= current_locale() === 'am' ? 'ለርክክብ ዝግጁ የግዢ ትዕዛዞች (PO)' : 'Purchase Orders Awaiting Receipt' ?></h3>
+    <table>
+        <thead><tr><th>PO</th><th><?= current_locale() === 'am' ? 'አቅራቢ' : 'Supplier' ?></th><th><?= current_locale() === 'am' ? 'ዕቃ' : 'Item' ?></th><th><?= current_locale() === 'am' ? 'መጠን' : 'Qty' ?></th><th><?= current_locale() === 'am' ? 'እርምጃ' : 'Action' ?></th></tr></thead>
+        <tbody>
+        <?php foreach ($receivablePOs as $po): ?>
+            <tr>
+                <td>#<?= (int)$po['id'] ?></td>
+                <td><?= h($po['supplier_name']) ?></td>
+                <td><strong><?= h($po['item_name']) ?></strong></td>
+                <td><?= number_format((float)$po['quantity'], 2) ?> <?= h($po['unit']) ?></td>
+                <td>
+                    <?php if (has_role(['warehouse_keeper', 'general_manager', 'super_admin'])): ?>
+                    <form method="post" onsubmit="return confirm('<?= current_locale() === 'am' ? 'ዕቃው በአካል ደርሶ መረከብዎን ያረጋግጣሉ?' : 'Confirm the goods physically arrived and you received them?' ?>')"><?= csrf_field() ?>
+                        <input type="hidden" name="receive_po" value="<?= (int)$po['id'] ?>">
+                        <button class="btn" type="submit" style="padding:4px 12px;font-size:12px;background:#2e7d32;border-color:#2e7d32">✓ <?= current_locale() === 'am' ? 'ተረክቤያለሁ' : 'Receive Goods' ?></button>
+                    </form>
+                    <?php else: ?>
+                    <span class="text-muted" style="font-size:12px"><?= current_locale() === 'am' ? 'የመጋዘን ኃላፊ ብቻ' : 'Warehouse keeper only' ?></span>
+                    <?php endif; ?>
+                </td>
+            </tr>
+        <?php endforeach; ?>
+        </tbody>
+    </table>
+</div>
+<?php endif; ?>
 
 <!-- TRACK RECENT PURCHASE REQUESTS -->
 <div class="card">
