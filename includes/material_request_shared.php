@@ -407,10 +407,16 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
     try {
         render_dept_material_request_page_inner($roleName, $deptCode, $pageTitleKey, $pageTitleFallback);
     } catch (Throwable $e) {
-        error_log('material_request page failed: ' . $e->getMessage());
+        // Self-contained on purpose: if the fatal was inside the
+        // functions.php/auth.php require, h()/current_locale() do not
+        // exist yet and calling them here re-fatals as HTTP 500,
+        // masking the real error (Dec 28 live dairy 500 after PR #11).
+        error_log('material_request page failed: ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
         if (!headers_sent()) { http_response_code(200); }
-        echo '<div class="card" style="border-left:5px solid #d32f2f;margin:24px"><strong>⚠️ '
-            . h(current_locale() === 'am' ? 'ገጹን መጫን አልተቻለም። እባክዎ እንደገና ይሞክሩ ወይም አስተዳዳሪውን ያሳውቁ።' : 'Could not load this page. Please retry or tell the administrator.')
-            . '</strong><div class="text-muted" style="font-size:12px;margin-top:4px">' . h($e->getMessage()) . '</div></div>';
+        echo '<div style="border-left:5px solid #d32f2f;margin:24px;padding:16px;font-family:sans-serif"><strong>'
+            . 'Could not load this page. Please retry or tell the administrator.</strong>'
+            . '<div style="font-size:12px;margin-top:4px">'
+            . htmlspecialchars($e->getMessage() . ' @ ' . basename($e->getFile()) . ':' . $e->getLine(), ENT_QUOTES, 'UTF-8')
+            . '</div></div>';
     }
 }
