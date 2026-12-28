@@ -139,6 +139,7 @@ if (($_GET['export'] ?? '') === 'csv') {
             $rows = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title,
                                           COUNT(CASE WHEN a.status = 'present' THEN 1 END) AS present_days,
                                           COUNT(CASE WHEN a.status = 'half_day' THEN 1 END) AS half_days,
+                                          COUNT(CASE WHEN a.status = 'late' THEN 1 END) AS late_days,
                                           COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days,
                                           COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days
                                    FROM employees e 
@@ -497,6 +498,7 @@ elseif ($mod === 'employees'):
     $stmt = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title,
                                   COUNT(CASE WHEN a.status = 'present' THEN 1 END) AS present_days,
                                   COUNT(CASE WHEN a.status = 'half_day' THEN 1 END) AS half_days,
+                                          COUNT(CASE WHEN a.status = 'late' THEN 1 END) AS late_days,
                                   COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days,
                                   COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days,
                                   COUNT(a.id) AS total_days 
@@ -512,14 +514,14 @@ elseif ($mod === 'employees'):
 <div class="card">
     <h3>👥 <?= current_locale() === 'am' ? 'የሰራተኞች የስራ መገኘት አፈጻጸም' : 'Staff Attendance Performance' ?> — <?= eth_date($from) ?> <?= current_locale() === 'am' ? 'እስከ' : 'to' ?> <?= eth_date($to) ?></h3>
     <table>
-        <thead><tr><th><?= current_locale()==='am'?'መለያ ቁጥር':'Emp No' ?></th><th><?= current_locale()==='am'?'ሙሉ ስም':'Full Name' ?></th><th><?= current_locale()==='am'?'የስራ ክፍል':'Department' ?></th><th><?= current_locale()==='am'?'የስራ መደብ':'Job Title' ?></th><th><?= current_locale()==='am'?'የተገኙበት ቀን':'Present Days' ?></th><th><?= current_locale()==='am'?'ግማሽ ቀን':'Half Days' ?></th><th><?= current_locale()==='am'?'የቀሩበት ቀን':'Absent Days' ?></th><th><?= current_locale()==='am'?'በፈቃድ (Leave)':'On Leave' ?></th><th><?= current_locale()==='am'?'የመገኘት ምጣኔ':'Attendance Rate' ?></th></tr></thead>
+        <thead><tr><th><?= current_locale()==='am'?'መለያ ቁጥር':'Emp No' ?></th><th><?= current_locale()==='am'?'ሙሉ ስም':'Full Name' ?></th><th><?= current_locale()==='am'?'የስራ ክፍል':'Department' ?></th><th><?= current_locale()==='am'?'የስራ መደብ':'Job Title' ?></th><th><?= current_locale()==='am'?'የተገኙበት ቀን':'Present Days' ?></th><th><?= current_locale()==='am'?'ግማሽ ቀን':'Half Days' ?></th><th><?= current_locale()==='am'?'ዘግይቷል':'Late Days' ?></th><th><?= current_locale()==='am'?'የቀሩበት ቀን':'Absent Days' ?></th><th><?= current_locale()==='am'?'በፈቃድ (Leave)':'On Leave' ?></th><th><?= current_locale()==='am'?'የመገኘት ምጣኔ':'Attendance Rate' ?></th></tr></thead>
         <tbody>
         <?php foreach ($empRows as $r): ?>
             <?php
             // Half day counts half; approved leave is excluded entirely.
             // No attendance records at all = unknown (—), never 100%.
-            $rateDenom = (int)$r['present_days'] + (int)$r['absent_days'] + (int)$r['half_days'];
-            $pct = $rateDenom > 0 ? round(((int)$r['present_days'] + 0.5 * (int)$r['half_days']) / $rateDenom * 100, 1) : null;
+            $rateDenom = (int)$r['present_days'] + (int)($r['late_days'] ?? 0) + (int)$r['absent_days'] + (int)$r['half_days'];
+            $pct = $rateDenom > 0 ? round(((int)$r['present_days'] + (int)($r['late_days'] ?? 0) + 0.5 * (int)$r['half_days']) / $rateDenom * 100, 1) : null;
             ?>
             <tr>
                 <td><code><?= h($r['employee_number']) ?></code></td>
@@ -528,6 +530,7 @@ elseif ($mod === 'employees'):
                 <td><?= h($r['job_title'] ?: '—') ?></td>
                 <td><span class="badge milking"><?= (int)$r['present_days'] ?> days</span></td>
                 <td><?= $r['half_days'] > 0 ? '<span class="badge dry">'.((int)$r['half_days']).'</span>' : '0' ?></td>
+                <td><?= ($r['late_days'] ?? 0) > 0 ? '<span class="badge dry">'.((int)$r['late_days']).'</span>' : '0' ?></td>
                 <td><?= $r['absent_days'] > 0 ? '<span class="badge sold">'.((int)$r['absent_days']).'</span>' : '0' ?></td>
                 <td><?= $r['leave_days'] > 0 ? '<span class="badge dry">'.((int)$r['leave_days']).'</span>' : '0' ?></td>
                 <td>

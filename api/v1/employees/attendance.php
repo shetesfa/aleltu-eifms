@@ -42,8 +42,8 @@ $notes  = is_string($body['notes'] ?? null) ? trim($body['notes']) : '';
 if ($empId === false || $empId <= 0) api_error('employee_id required');
 if (!hr_valid_date($date)) api_error('attendance_date must be a valid Y-m-d date');
 // on_leave is written only by approved leave (leave_decide), never here.
-if (!in_array($status, ['present', 'absent', 'half_day'], true)) {
-    api_error('Invalid status: must be present, absent or half_day');
+if (!in_array($status, ['present', 'absent', 'half_day', 'late'], true)) {
+    api_error('Invalid status: must be present, absent, half_day or late');
 }
 
 $empStmt = db()->prepare("SELECT id, status FROM employees WHERE id = ? LIMIT 1");

@@ -21,7 +21,7 @@ $onLeaveEmployees = (int) db()->query(
 )->fetchColumn();
 $pendingLeaveReqs = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status = 'pending'")->fetchColumn();
 $todayPresent = (float) db()->query(
-    "SELECT COALESCE(SUM(CASE WHEN a.status = 'present' THEN 1 WHEN a.status = 'half_day' THEN 0.5 ELSE 0 END), 0)
+    "SELECT COALESCE(SUM(CASE WHEN a.status IN ('present','late') THEN 1 WHEN a.status = 'half_day' THEN 0.5 ELSE 0 END), 0)
      FROM attendance a
      JOIN employees e ON e.id = a.employee_id
      WHERE a.attendance_date = CURDATE() AND e.status IN ('active', 'on_leave')"

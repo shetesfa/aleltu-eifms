@@ -130,6 +130,9 @@ th { background: #f5f5f5; font-weight: 600; font-size: 12px; }
         <thead><tr><th><?= current_locale() === 'am' ? 'ዝርዝር መግለጫ' : 'Description' ?></th><th style="text-align:right"><?= current_locale() === 'am' ? 'መጠን (ብር)' : 'Amount (ETB)' ?></th></tr></thead>
         <tbody>
             <tr><td><?= h(t('payroll.base_salary', 'Base Monthly Salary')) ?></td><td style="text-align:right"><?= number_format($slip['slip_base_salary'] ?? 0, 2) ?></td></tr>
+            <?php $earnedBasic = (float)($slip['gross_pay'] ?? 0) - (float)($slip['allowances'] ?? 0); if (abs($earnedBasic - (float)($slip['slip_base_salary'] ?? 0)) > 0.01): ?>
+            <tr><td><?= current_locale() === 'am' ? 'በተቀጠሩበት ቀን/መገኘት የተሰላ መሰረታዊ ደመወዝ' : 'Earned Basic (prorated by hire date / attendance)' ?></td><td style="text-align:right"><?= number_format($earnedBasic, 2) ?></td></tr>
+            <?php endif; ?>
             <tr><td><?= h(t('payroll.daily_rate', 'Daily Rate')) ?></td><td style="text-align:right"><?= number_format($slip['daily_rate'] ?? 0, 2) ?></td></tr>
             <tr><td><?= current_locale() === 'am' ? 'የተሰላበት የስራ/የፈቃድ ቀናት' : 'Days Present / Worked' ?></td><td style="text-align:right"><?= (float)$slip['days_present'] ?> <?= current_locale() === 'am' ? 'ቀናት' : 'day(s)' ?></td></tr>
             <?php if (!empty($slip['allowances']) && (float)$slip['allowances'] > 0): ?>

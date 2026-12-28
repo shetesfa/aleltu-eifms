@@ -34,6 +34,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
         if (isset($_POST['edit_employee'])) {
+            $fullName = trim($_POST['full_name'] ?? '');
+            $amharicName = trim($_POST['amharic_name'] ?? '');
+            if ($fullName === '' || mb_strlen($fullName) > 150 || mb_strlen($amharicName) > 150) {
+                throw new InvalidArgumentException(current_locale() === 'am' ? 'ሙሉ ስም ያስፈልጋል (ከ150 ፊደል አይበልጥም)።' : 'Full name is required (max 150 characters).');
+            }
+            $annualLeaveRaw = trim($_POST['annual_leave_days'] ?? '');
+            if ($annualLeaveRaw !== '' && (!is_numeric($annualLeaveRaw) || (float)$annualLeaveRaw < 0 || (float)$annualLeaveRaw > 365)) {
+                throw new InvalidArgumentException('Annual leave days must be between 0 and 365.');
+            }
             $salaryRaw = trim($_POST['base_salary'] ?? '');
             if ($salaryRaw !== '' && (!is_numeric($salaryRaw) || (float) $salaryRaw < 0)) {
                 throw new InvalidArgumentException('Base salary must be a number of 0 or more.');
@@ -63,22 +72,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $nationalId = trim($_POST['national_id'] ?? '');
             $phone      = trim($_POST['phone'] ?? '');
             $position   = trim($_POST['job_title'] ?? '');
-            db()->prepare(
-                "UPDATE employees
-                 SET base_salary = ?, department_id = ?, employment_type = ?,
-                     hire_date = ?, national_id = ?, phone = ?, job_title = ?
-                 WHERE id = ?"
-            )->execute([
-                $salaryRaw === '' ? null : (float) $salaryRaw,
-                $deptId,
-                $empType,
-                $hireDate === '' ? null : $hireDate,
-                $nationalId === '' ? null : $nationalId,
-                $phone === '' ? null : $phone,
-                $position === '' ? null : $position,
-                $id,
-            ]);
-            log_activity('employees', 'update', 'employees', $id, 'HR edited employee details (salary/department/type/hire date/national id/phone/position).');
+            try {
+                db()->prepare(
+                    "UPDATE employees
+                     SET full_name = ?, amharic_name = ?, annual_leave_days = ?,
+                         base_salary = ?, department_id = ?, employment_type = ?,
+                         hire_date = ?, national_id = ?, phone = ?, job_title = ?
+                     WHERE id = ?"
+                )->execute([$fullName, $amharicName === '' ? null : $amharicName,
+                    $annualLeaveRaw === '' ? 16 : (float) $annualLeaveRaw,
+                    $salaryRaw === '' ? null : (float) $salaryRaw, $deptId, $empType,
+                    $hireDate === '' ? null : $hireDate, $nationalId === '' ? null : $nationalId,
+                    $phone === '' ? null : $phone, $position === '' ? null : $position, $id]);
+            } catch (Throwable) { // annual_leave_days arrives with sql/024
+                db()->prepare(
+                    "UPDATE employees SET full_name = ?, amharic_name = ?, base_salary = ?,
+                        department_id = ?, employment_type = ?, hire_date = ?,
+                        national_id = ?, phone = ?, job_title = ? WHERE id = ?"
+                )->execute([$fullName, $amharicName === '' ? null : $amharicName,
+                    $salaryRaw === '' ? null : (float) $salaryRaw, $deptId, $empType,
+                    $hireDate === '' ? null : $hireDate, $nationalId === '' ? null : $nationalId,
+                    $phone === '' ? null : $phone, $position === '' ? null : $position, $id]);
+            }
+            $renameNote = ($emp['full_name'] !== $fullName)
+                ? " Renamed employee '{$emp['full_name']}' -> '{$fullName}'." : '';
+            log_activity('employees', 'update', 'employees', $id, 'HR edited employee details.' . $renameNote);
             flash(current_locale() === 'am' ? '✓ የሰራተኛው መረጃ ተዘምኗል።' : 'Employee details updated.');
         } elseif (isset($_POST['link_user'])) {
             if ($hrRestrictedTarget) {
@@ -281,6 +299,16 @@ $statusLogs = $statusLogs->fetchAll();
         <input type="hidden" name="edit_employee" value="1">
         <div class="form-row">
             <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'ሙሉ ስም (ትክክለኛ ስም) *' : 'Full Name (correct name) *' ?></label>
+                <input type="text" name="full_name" required maxlength="150" value="<?= h($emp['full_name']) ?>">
+            </div>
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'የአማርኛ ስም' : 'Amharic Name' ?></label>
+                <input type="text" name="amharic_name" maxlength="150" value="<?= h($emp['amharic_name'] ?? '') ?>">
+            </div>
+        </div>
+        <div class="form-row">
+            <div class="form-group">
                 <label><?= current_locale() === 'am' ? 'መሰረታዊ ደመወዝ (ETB)' : 'Base Salary (ETB)' ?></label>
                 <input type="number" step="0.01" min="0" name="base_salary" value="<?= h($emp['base_salary'] ?? '') ?>">
             </div>
@@ -317,6 +345,10 @@ $statusLogs = $statusLogs->fetchAll();
                 <label><?= current_locale() === 'am' ? 'ስልክ ቁጥር' : 'Phone' ?></label>
                 <input type="tel" name="phone" value="<?= h($emp['phone'] ?? '') ?>">
             </div>
+        </div>
+        <div class="form-group">
+            <label><?= current_locale() === 'am' ? 'የዓመት ፈቃድ ቀናት' : 'Annual Leave Days / Year' ?></label>
+            <input type="number" step="0.5" min="0" max="365" name="annual_leave_days" value="<?= h($emp['annual_leave_days'] ?? 16) ?>">
         </div>
         <div class="form-group">
             <label><?= current_locale() === 'am' ? 'የስራ መደብ / ኃላፊነት' : 'Position / Job Title' ?></label>
@@ -364,7 +396,7 @@ $statusLogs = $statusLogs->fetchAll();
             <?php foreach ($attendance as $a): ?>
                 <tr>
                     <td><?= eth_date($a['attendance_date']) ?></td>
-                    <td><span class="badge <?= $a['status'] === 'present' ? 'milking' : 'sold' ?>"><?= h(ucfirst($a['status'])) ?></span></td>
+                    <td><span class="badge <?= in_array($a['status'], ['present','late'], true) ? 'milking' : ($a['status'] === 'half_day' ? 'dry' : 'sold') ?>"><?= h(ucfirst(str_replace('_',' ',$a['status']))) ?></span></td>
                     <td><?= $a['check_in_at'] ? eth_time($a['check_in_at']) : '—' ?></td>
                 </tr>
             <?php endforeach; ?>
@@ -377,6 +409,11 @@ $statusLogs = $statusLogs->fetchAll();
     <!-- Leave Requests -->
     <div class="card">
         <h3>Leave Requests</h3>
+        <?php $lb = leave_balance($id); ?>
+        <p><strong><?= current_locale() === 'am' ? 'የፈቃድ ቀሪ' : 'Leave balance' ?> <?= $lb['year'] ?>:</strong>
+           <?= rtrim(rtrim(number_format($lb['remaining'],1),'0'),'.') ?> / <?= rtrim(rtrim(number_format($lb['entitlement'],1),'0'),'.') ?>
+           <?= current_locale() === 'am' ? 'ቀን ቀርቷል' : 'days remaining' ?>
+           (<?= current_locale() === 'am' ? 'የተጠቀመ' : 'used' ?> <?= rtrim(rtrim(number_format($lb['used'],1),'0'),'.') ?>)</p>
         <table>
             <tr><th>Dates</th><th>Reason</th><th>Status</th></tr>
             <?php foreach ($leaves as $l): ?>

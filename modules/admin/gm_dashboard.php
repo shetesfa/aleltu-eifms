@@ -28,7 +28,7 @@ $cash = finance_cash_position();
 $pendingPOs = (int) db()->query("SELECT COUNT(*) FROM fin_purchase_orders WHERE status = 'pending_approval'")->fetchColumn();
 $pendingExpenses = (int) db()->query("SELECT COUNT(*) FROM fin_expenses WHERE status = 'pending'")->fetchColumn();
 $activeEmployees = (int) db()->query("SELECT COUNT(*) FROM employees WHERE status = 'active'")->fetchColumn();
-$todayPresent = (int) db()->query("SELECT COUNT(DISTINCT employee_id) FROM attendance WHERE attendance_date = CURDATE() AND status = 'present'")->fetchColumn();
+$todayPresent = (int) db()->query("SELECT COUNT(DISTINCT employee_id) FROM attendance WHERE attendance_date = CURDATE() AND status IN ('present','late')")->fetchColumn();
 $pendingLeaves = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status IN ('pending', 'manager_approved')")->fetchColumn();
 
 // Pending Action Items for General Manager

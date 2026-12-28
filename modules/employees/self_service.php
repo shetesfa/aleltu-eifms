@@ -84,7 +84,7 @@ $attendanceSummary->execute([$empId]);
 $attRows = $attendanceSummary->fetchAll();
 $attByStatus = [];
 foreach ($attRows as $r) $attByStatus[$r['status']] = (int)$r['cnt'];
-$presentDays = ($attByStatus['present'] ?? 0) + 0.5 * ($attByStatus['half_day'] ?? 0);
+$presentDays = ($attByStatus['present'] ?? 0) + ($attByStatus['late'] ?? 0) + 0.5 * ($attByStatus['half_day'] ?? 0);
 $presentDaysLabel = rtrim(rtrim(number_format($presentDays, 1), '0'), '.');
 $absentDays  = $attByStatus['absent'] ?? 0;
 
@@ -184,6 +184,7 @@ $greeting = $hour < 12
             $todayBadgeStyle = match($todayStatus) {
                 'present'           => 'background:rgba(46,125,50,0.15);border:1px solid #2e7d32;color:#2e7d32;',
                 'half_day'          => 'background:rgba(230,81,0,0.15);border:1px solid #e65100;color:#e65100;',
+                'late'              => 'background:rgba(239,108,0,0.15);border:1px solid #ef6c00;color:#ef6c00;',
                 'on_leave', 'leave' => 'background:rgba(21,101,192,0.15);border:1px solid #1565c0;color:#1565c0;',
                 'absent'            => 'background:rgba(198,40,40,0.15);border:1px solid #c62828;color:#c62828;',
                 default             => 'background:var(--hover, rgba(127,127,127,0.12));border:1px solid var(--border);color:var(--text-muted);'
@@ -191,6 +192,7 @@ $greeting = $hour < 12
             $todayBadgeText = match($todayStatus) {
                 'present'           => (current_locale()==='am' ? '🟢 ዛሬ ተገኝተዋል' : '🟢 Present Today') . ($checkinTime ? " ({$checkinTime})" : ''),
                 'half_day'          => (current_locale()==='am' ? '🟡 ግማሽ ቀን' : '🟡 Half Day'),
+                'late'              => (current_locale()==='am' ? '🟠 ዛሬ ዘግይተዋል' : '🟠 Late Today'),
                 'on_leave', 'leave' => (current_locale()==='am' ? '🏖️ በጸደቀ ፈቃድ ላይ' : '🏖️ On Approved Leave'),
                 'absent'            => (current_locale()==='am' ? '🔴 ዛሬ ቀሪ ተመዝግቧል' : '🔴 Marked Absent Today'),
                 default             => (current_locale()==='am' ? '⏳ በHR ገና አልተመዘገበም' : '⏳ Pending HR Attendance')
@@ -273,11 +275,12 @@ $greeting = $hour < 12
                 </thead>
                 <tbody>
                     <?php foreach ($recentAtt as $a):
-                        $cls = match($a['status']) { 'present'=>'milking','absent'=>'sold','half_day'=>'dry', default=>'active' };
+                        $cls = match($a['status']) { 'present'=>'milking','absent'=>'sold','half_day'=>'dry','late'=>'dry', default=>'active' };
                         $lbl = match($a['status']) {
                             'present'  => (current_locale()==='am'?'🟢 ተገኝቷል':'🟢 Present'),
                             'absent'   => (current_locale()==='am'?'🔴 ቀሪ':'🔴 Absent'),
                             'half_day' => (current_locale()==='am'?'🟡 ግማሽ ቀን':'🟡 Half Day'),
+                            'late'     => (current_locale()==='am'?'🟠 ዘግይቷል':'🟠 Late'),
                             'on_leave' => (current_locale()==='am'?'🏖️ ፈቃድ':'🏖️ Leave'),
                             default    => $a['status']
                         };
@@ -323,6 +326,11 @@ $greeting = $hour < 12
             </button>
         </form>
 
+        <?php $lb = leave_balance($empId); ?>
+        <p><strong><?= current_locale() === 'am' ? 'የፈቃድ ቀሪ' : 'Leave balance' ?> <?= $lb['year'] ?>:</strong>
+           <?= rtrim(rtrim(number_format($lb['remaining'],1),'0'),'.') ?> / <?= rtrim(rtrim(number_format($lb['entitlement'],1),'0'),'.') ?>
+           <?= current_locale() === 'am' ? 'ቀን ቀርቷል' : 'days remaining' ?>
+           (<?= current_locale() === 'am' ? 'የተጠቀመ' : 'used' ?> <?= rtrim(rtrim(number_format($lb['used'],1),'0'),'.') ?>)</p>
         <h4 style="margin:16px 0 8px;font-size:14px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;">
             <?= current_locale() === 'am' ? 'የቅርብ ጊዜ የፈቃድ ጥያቄዎች ታሪክ' : 'My Leave Requests Log' ?>
         </h4>
@@ -368,6 +376,8 @@ $greeting = $hour < 12
                 <thead>
                     <tr style="border-bottom:2px solid var(--border);text-align:left;">
                         <th style="padding:8px 10px;"><?= current_locale() === 'am' ? 'የክፍያ ወቅት' : 'Payroll Period' ?></th>
+                        <th style="padding:8px 10px;"><?= current_locale() === 'am' ? 'ጠቅላላ ገቢ' : 'Gross' ?></th>
+                        <th style="padding:8px 10px;"><?= current_locale() === 'am' ? 'የብድር ተቀናሽ' : 'Loan Ded.' ?></th>
                         <th style="padding:8px 10px;"><?= current_locale() === 'am' ? 'የተጣራ ደመወዝ' : 'Net Pay' ?></th>
                         <th style="padding:8px 10px;"><?= current_locale() === 'am' ? 'ሁኔታ' : 'Status' ?></th>
                         <th style="padding:8px 10px;text-align:right;"><?= current_locale() === 'am' ? 'ማተሚያ' : 'Print' ?></th>
@@ -377,6 +387,8 @@ $greeting = $hour < 12
                     <?php foreach ($myPayslips as $p): ?>
                     <tr style="border-bottom:1px solid var(--border);">
                         <td style="padding:10px;font-size:12px;"><?= h(eth_date($p['period_start'])) ?> → <?= h(eth_date($p['period_end'])) ?></td>
+                        <td style="padding:10px;"><?= number_format((float)($p['gross_pay'] ?? 0), 2) ?> ETB</td>
+                        <td style="padding:10px;color:#6d4c41;"><?= (float)($p['loan_deduction'] ?? 0) > 0 ? number_format((float)$p['loan_deduction'], 2) . ' ETB' : '—' ?></td>
                         <td style="padding:10px;"><strong style="color:var(--success, #2e7d32);"><?= number_format((float)($p['net_pay'] ?? $p['base_salary']), 2) ?> ETB</strong></td>
                         <td style="padding:10px;">
                             <?php

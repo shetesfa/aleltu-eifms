@@ -565,7 +565,7 @@ if ($selectedRunId > 0) {
                                 <th><?= current_locale() === 'am' ? 'የስራ ክፍል' : 'Department' ?></th>
                                 <th style="text-align:right"><?= current_locale() === 'am' ? 'መሰረታዊ' : 'Base' ?></th>
                                 <th style="text-align:center"><?= current_locale() === 'am' ? 'ቀን' : 'Days' ?></th>
-                                <th style="text-align:right"><?= current_locale() === 'am' ? 'ጠቅላላ ገቢ' : 'Gross' ?></th>
+                                <th style="text-align:right"><?= current_locale() === 'am' ? 'ጠቅላላ ገቢ (ቦነስ ጨምሮ)' : 'Gross (incl. bonus)' ?></th>
                                 <th style="text-align:right;color:#00897b"><?= current_locale() === 'am' ? 'ቦነስ/አበል' : 'Bonus' ?></th>
                                 <th style="text-align:right;color:#e65100"><?= current_locale() === 'am' ? "ጡረታ {$pensionEmployeeRate}%" : 'Pension' ?></th>
                                 <th style="text-align:right;color:#c2185b"><?= current_locale() === 'am' ? 'ስራ ግብር' : 'Tax' ?></th>
@@ -591,8 +591,11 @@ if ($selectedRunId > 0) {
                                             <?= h($p['dept_name'] ?: (current_locale() === 'am' ? 'አልተመደበም' : 'General')) ?>
                                         </span>
                                     </td>
-                                    <td style="text-align:right"><?= number_format($p['base_salary'], 2) ?></td>
-                                    <td style="text-align:center"><?= (int)$p['days_present'] ?> ቀ</td>
+                                    <td style="text-align:right"><?= number_format($p['base_salary'], 2) ?>
+                                        <?php $earnedBasic = (float)$p['gross_pay'] - (float)$p['allowances']; if (abs($earnedBasic - (float)$p['base_salary']) > 0.01): ?>
+                                        <br><small class="text-muted" title="<?= current_locale() === 'am' ? 'በተቀጠሩበት ቀን/መገኘት የተሰላ' : 'Prorated by hire date / attendance' ?>"><?= current_locale() === 'am' ? 'የተሰላ' : 'earned' ?> <?= number_format($earnedBasic, 2) ?></small>
+                                        <?php endif; ?></td>
+                                    <td style="text-align:center"><?= rtrim(rtrim(number_format((float)$p['days_present'],1),'0'),'.') ?> ቀ</td>
                                     <td style="text-align:right"><strong><?= number_format($p['gross_pay'], 2) ?></strong></td>
                                     <td style="text-align:right;color:#00897b">
                                         <?php if ((float)$p['allowances'] > 0): ?>
