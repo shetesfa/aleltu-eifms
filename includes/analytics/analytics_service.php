@@ -536,6 +536,19 @@ function an_collect(PDO $pdo, string $from, string $to): array
         $acc->add($r['dt'], 'feed_production', 'feed_harvest_kg', (float)$r['kg']);
     }
 
+    // Manufactured feed (separate metric: harvested crop later used as a
+    // batch ingredient must not double-count the same kg).
+    $st = $pdo->prepare(
+        "SELECT production_date AS dt, SUM(produced_quantity_kg) AS kg
+           FROM feed_production_batches
+          WHERE status = 'completed' AND production_date BETWEEN :f AND :t
+          GROUP BY production_date"
+    );
+    $st->execute([':f' => $from, ':t' => $to]);
+    foreach ($st->fetchAll() as $r) {
+        $acc->add($r['dt'], 'feed_production', 'feed_produced_kg', (float)$r['kg']);
+    }
+
     /* ---------- F. VETERINARY / HEALTH (de-duplicated between the two cow health tables) ---------- */
     $st = $pdo->prepare(
         "SELECT dt, st, COUNT(*) AS n FROM (

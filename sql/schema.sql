@@ -242,7 +242,7 @@ CREATE TABLE wh_stock_items (
     id INT AUTO_INCREMENT PRIMARY KEY,
     sku VARCHAR(50) NOT NULL UNIQUE,
     name VARCHAR(150) NOT NULL,
-    product_class ENUM('milk','feed','medicine','equipment','spare_parts','general') NOT NULL,
+    product_class ENUM('milk','feed','medicine','equipment','spare_parts','general','fish','fingerlings','eggs','poultry_meat','birds') NOT NULL,
     department_scope VARCHAR(20) NULL,
     partition_code ENUM('finished_products','feed_nutrition','materials_supplies') NOT NULL DEFAULT 'finished_products',
     unit VARCHAR(20) NOT NULL,
@@ -588,8 +588,8 @@ CREATE TABLE dist_vehicles (
 
 CREATE TABLE dist_dispatches (
     id INT AUTO_INCREMENT PRIMARY KEY,
-    vehicle_id INT NOT NULL,
-    driver_id INT NOT NULL,
+    vehicle_id INT NULL, -- optional: walk-in direct sale has no vehicle (sql/020)
+    driver_id INT NULL,
     destination_pos_location VARCHAR(150) NOT NULL,
     warehouse_id INT NOT NULL,
     stock_item_id INT NOT NULL,
@@ -777,16 +777,32 @@ INSERT INTO wh_warehouses (name, product_class, location) VALUES
 ('Milk Cold Store', 'milk', 'Main Site'),
 ('Feed Store', 'feed', 'Main Site'),
 ('Medicine Store', 'medicine', 'Main Site'),
-('Fish Cold Store', 'general', 'Main Site');
+('Fish Cold Store', 'general', 'Main Site'),
+('Egg Store', 'general', 'Main Site');
 
-INSERT INTO wh_stock_items (sku, name, product_class, unit, is_perishable) VALUES
-('MILK-RAW', 'Raw Milk', 'milk', 'liters', 1),
-('FEED-LAYER', 'Layer Mash', 'feed', 'kg', 0),
-('FISH-TILAPIA', 'Tilapia (harvested)', 'general', 'kg', 1),
-('FEED-DAIRY-MIX', 'Dairy Feed Mix', 'feed', 'kg', 0);
+INSERT INTO wh_stock_items (sku, name, product_class, department_scope, partition_code, unit, is_perishable) VALUES
+('MILK-RAW', 'Raw Milk', 'milk', 'dairy', 'finished_products', 'liters', 1),
+('FEED-LAYER', 'Layer Mash', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('FISH-TILAPIA', 'Tilapia (harvested)', 'general', 'fish', 'finished_products', 'kg', 1),
+('FEED-DAIRY-MIX', 'Dairy Feed Mix', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('EGG-TABLE-01', 'Table Eggs (ዕንቁላል)', 'eggs', 'poultry', 'finished_products', 'pcs', 1),
+('RAW-MAIZE-BRAN', 'Maize Bran', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-WHEAT-BRAN', 'Wheat Bran', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-MAIZE-GRAIN', 'Crushed Maize Grain', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-SOYBEAN-MEAL', 'Soybean Meal', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-SUNFLOWER-CAKE', 'Sunflower Cake', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-NOUG-CAKE', 'Noug Cake', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-LIMESTONE', 'Limestone Powder', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-SALT', 'Salt', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-PREMIX', 'Vitamin/Mineral Premix', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0),
+('RAW-MOLASSES', 'Molasses', 'feed', 'feed_production', 'feed_nutrition', 'kg', 0);
 
-INSERT INTO fin_bank_accounts (bank_name, account_name, account_number, opening_balance) VALUES
-('Oromia Bank', 'Aleltu Farm Company - Main Account', '1000200030004000', 500000.00);
+-- Zero opening balances: real money is entered by the owner, never seeded.
+INSERT INTO fin_bank_accounts (bank_name, account_type, account_name, account_number, opening_balance, current_balance) VALUES
+('Oromia Bank', 'bank', 'Aleltu Farm Company - Main Account', '1000200030004000', 0, 0),
+('Commercial Bank of Ethiopia (CBE)', 'bank', 'Aleltu Farm - CBE Account', 'CBE-001', 0, 0),
+('Telebirr', 'mobile', 'Aleltu Farm - Telebirr', 'TELEBIRR-001', 0, 0),
+('Cash Safe', 'cash', 'Petty Cash Vault', 'CASH-001', 0, 0);
 
 SET FOREIGN_KEY_CHECKS = 1;
 

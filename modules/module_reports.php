@@ -95,12 +95,12 @@ if (($_GET['export'] ?? '') === 'csv') {
 
         case 'distribution':
             fputcsv($out, ['Date', 'Vehicle Plate', 'Driver Name', 'Item Sold', 'Qty', 'Unit Price (ETB)', 'Total Value (ETB)', 'Amount Paid (ETB)', 'Unpaid Balance (ETB)', 'Status']);
-            $rows = db()->prepare("SELECT COALESCE(DATE(d.dispatched_at), DATE(d.created_at)) AS ddate, v.plate_number, 
+            $rows = db()->prepare("SELECT COALESCE(DATE(d.dispatched_at), DATE(d.created_at)) AS ddate, COALESCE(v.plate_number, '—') AS plate_number, 
                                           COALESCE(d.driver_name, v.driver_name, '—'), i.name, d.quantity_dispatched, 
                                           d.unit_price, d.total_price, d.amount_paid, 
                                           (d.total_price - d.amount_paid) AS balance, d.payment_status
                                    FROM dist_dispatches d
-                                   JOIN dist_vehicles v ON v.id = d.vehicle_id
+                                   LEFT JOIN dist_vehicles v ON v.id = d.vehicle_id
                                    JOIN wh_stock_items i ON i.id = d.stock_item_id
                                    WHERE (DATE(d.created_at) BETWEEN ? AND ? OR DATE(d.dispatched_at) BETWEEN ? AND ?)
                                    ORDER BY d.id DESC");
@@ -317,10 +317,10 @@ if ($mod === 'dairy'):
 // ---- 2. DISTRIBUTION & SALES REPORT ----
 elseif ($mod === 'distribution'):
     $stmt = db()->prepare(
-        "SELECT d.*, v.plate_number, COALESCE(d.driver_name, v.driver_name, '—') AS active_driver, i.name AS item_name, i.unit,
+        "SELECT d.*, COALESCE(v.plate_number, '—') AS plate_number, COALESCE(d.driver_name, v.driver_name, '—') AS active_driver, i.name AS item_name, i.unit,
                 COALESCE(DATE(d.dispatched_at), DATE(d.created_at)) AS ddate
          FROM dist_dispatches d
-         JOIN dist_vehicles v ON v.id = d.vehicle_id
+         LEFT JOIN dist_vehicles v ON v.id = d.vehicle_id
          JOIN wh_stock_items i ON i.id = d.stock_item_id
          WHERE (DATE(d.created_at) BETWEEN ? AND ? OR DATE(d.dispatched_at) BETWEEN ? AND ?)
          ORDER BY d.id DESC"
