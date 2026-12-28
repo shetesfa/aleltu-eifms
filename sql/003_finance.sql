@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS fin_payslips (
     tax_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     pension_employee DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     pension_employer DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    loan_deduction DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     deductions DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     net_pay DECIMAL(12,2) NOT NULL,
     total_paid DECIMAL(12,2) NOT NULL DEFAULT 0.00,

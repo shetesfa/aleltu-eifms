@@ -109,6 +109,7 @@ $totalStaff = count($employees);
 $presentCount = 0;
 $absentCount  = 0;
 $halfDayCount = 0;
+$lateCount = 0;
 $onLeaveCount = 0;
 $unmarkedCount= 0;
 
@@ -117,6 +118,7 @@ foreach ($employees as $emp) {
         'present'           => $presentCount++,
         'absent'            => $absentCount++,
         'half_day'          => $halfDayCount++,
+        'late'              => $lateCount++,
         'on_leave', 'leave' => $onLeaveCount++,
         default             => $unmarkedCount++
     };
@@ -134,21 +136,24 @@ $kpiStmt = db()->prepare(
         SUM(COALESCE(a.status, (SELECT 'on_leave' FROM leave_requests lr
              WHERE lr.employee_id = e.id AND lr.status = 'approved' AND ? BETWEEN lr.start_date AND lr.end_date LIMIT 1)) = 'half_day') AS half_cnt,
         SUM(COALESCE(a.status, (SELECT 'on_leave' FROM leave_requests lr
+             WHERE lr.employee_id = e.id AND lr.status = 'approved' AND ? BETWEEN lr.start_date AND lr.end_date LIMIT 1)) = 'late') AS late_cnt,
+        SUM(COALESCE(a.status, (SELECT 'on_leave' FROM leave_requests lr
              WHERE lr.employee_id = e.id AND lr.status = 'approved' AND ? BETWEEN lr.start_date AND lr.end_date LIMIT 1)) IN ('on_leave', 'leave')) AS leave_cnt
      FROM employees e
      LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date = ?
      WHERE {$kpiStatusWhere}"
 );
-$kpiStmt->execute([$date, $date, $date, $date, $date]);
+$kpiStmt->execute([$date, $date, $date, $date, $date, $date]);
 $kpi = $kpiStmt->fetch() ?: [];
 $kpiTotal   = (int) ($kpi['total'] ?? 0);
 $kpiPresent = (int) ($kpi['present_cnt'] ?? 0);
 $kpiAbsent  = (int) ($kpi['absent_cnt'] ?? 0);
 $kpiHalf    = (int) ($kpi['half_cnt'] ?? 0);
+$kpiLate    = (int) ($kpi['late_cnt'] ?? 0);
 $kpiLeave   = (int) ($kpi['leave_cnt'] ?? 0);
 // Rate denominator excludes leave and unmarked: present+absent+half only.
-$kpiRateDenominator = $kpiPresent + $kpiAbsent + $kpiHalf;
-$attRate = $kpiRateDenominator > 0 ? (($kpiPresent + ($kpiHalf * 0.5)) / $kpiRateDenominator) * 100 : 0;
+$kpiRateDenominator = $kpiPresent + $kpiLate + $kpiAbsent + $kpiHalf;
+$attRate = $kpiRateDenominator > 0 ? (($kpiPresent + $kpiLate + ($kpiHalf * 0.5)) / $kpiRateDenominator) * 100 : 0;
 
 // Calendar calculations
 $firstOfMonth = mktime(0, 0, 0, $calMonth, 1, $calYear);
@@ -344,6 +349,7 @@ if ($viewMode === 'matrix') {
                         'present'           => 'badge milking',
                         'absent'            => 'badge sold',
                         'half_day'          => 'badge dry',
+                        'late'              => 'badge dry',
                         'on_leave', 'leave' => 'badge active',
                         default             => 'badge'
                     };
@@ -351,6 +357,7 @@ if ($viewMode === 'matrix') {
                         'present'           => (current_locale()==='am'?'🟢 ተገኝቷል':'🟢 Present'),
                         'absent'            => (current_locale()==='am'?'🔴 ቀሪ':'🔴 Absent'),
                         'half_day'          => (current_locale()==='am'?'🟡 ግማሽ ቀን':'🟡 Half Day'),
+                        'late'              => (current_locale()==='am'?'🟠 ዘግይቷል':'🟠 Late'),
                         'on_leave', 'leave' => (current_locale()==='am'?'🏖️ ፈቃድ':'🏖️ On Leave'),
                         default             => (current_locale()==='am'?'⏳ አልተመዘገበም':'⏳ Unmarked')
                     };
@@ -393,6 +400,10 @@ if ($viewMode === 'matrix') {
                                     style="padding:4px 8px;font-size:12px;<?= $st==='half_day'?'background:#e65100;border-color:#e65100':'' ?>" title="Half Day">
                                 🟡 <?= current_locale()==='am'?'ግማሽ':'H' ?>
                             </button>
+                            <button class="btn <?= $st==='late'?'':'secondary' ?>" type="submit" name="status" value="late"
+                                    style="padding:4px 8px;font-size:12px;<?= $st==='late'?'background:#ef6c00;border-color:#ef6c00':'' ?>" title="Late">
+                                🟠 <?= current_locale()==='am'?'ዘግይቷል':'Late' ?>
+                            </button>
                             <?php if ($st === 'on_leave' || $st === 'leave'): ?>
                             <span class="badge active" style="padding:4px 8px;font-size:12px" title="<?= current_locale()==='am'?'ከጸደቀ ፈቃድ':'From approved leave' ?>">🏖️ <?= current_locale()==='am'?'ፈቃድ':'L' ?></span>
                             <?php endif; ?>
@@ -433,12 +444,13 @@ if ($viewMode === 'matrix') {
                 <th style="color:#2e7d32;font-weight:bold;padding:6px">P</th>
                 <th style="color:#b3261e;font-weight:bold;padding:6px">A</th>
                 <th style="color:#e65100;font-weight:bold;padding:6px">H</th>
+                <th style="color:#ef6c00;font-weight:bold;padding:6px">Late</th>
                 <th style="color:#1565c0;font-weight:bold;padding:6px">L</th>
             </tr>
         </thead>
         <tbody>
             <?php foreach ($employees as $emp):
-                $pCount = 0; $aCount = 0; $hCount = 0; $lCount = 0;
+                $pCount = 0; $aCount = 0; $hCount = 0; $lCount = 0; $lateCountM = 0;
                 $empRecords = $matrixData[$emp['id']] ?? [];
             ?>
             <tr style="border-bottom:1px solid var(--border)" data-emp-row="<?= (int)$emp['id'] ?>">
@@ -452,6 +464,7 @@ if ($viewMode === 'matrix') {
                     if ($st === 'present') { $pCount++; $mark = 'P'; $cellClass = 'att-p'; }
                     elseif ($st === 'absent') { $aCount++; $mark = 'A'; $cellClass = 'att-a'; }
                     elseif ($st === 'half_day') { $hCount++; $mark = 'H'; $cellClass = 'att-h'; }
+                    elseif ($st === 'late') { $lateCountM++; $mark = 'Lt'; $cellClass = 'att-h'; }
                     elseif ($st === 'on_leave' || $st === 'leave') { $lCount++; $mark = 'L'; $cellClass = 'att-l'; }
                     else { $mark = '—'; $cellClass = 'att-blank'; }
                 ?>
@@ -466,6 +479,7 @@ if ($viewMode === 'matrix') {
                 <td class="att-sum-p" style="font-weight:bold;padding:6px"><?= $pCount ?></td>
                 <td class="att-sum-a" style="font-weight:bold;padding:6px"><?= $aCount ?></td>
                 <td class="att-sum-h" style="font-weight:bold;padding:6px"><?= $hCount ?></td>
+                <td class="att-sum-late" style="font-weight:bold;padding:6px;color:#ef6c00"><?= $lateCountM ?></td>
                 <td class="att-sum-l" style="font-weight:bold;padding:6px;color:#1565c0"><?= $lCount ?></td>
             </tr>
             <?php endforeach; ?>
@@ -489,21 +503,24 @@ if ($viewMode === 'matrix') {
     var table = document.querySelector('.att-matrix');
     if (!table) return;
     var csrfToken = document.querySelector('#attCsrfForm input[name="csrf_token"]').value;
-    var order = ['', 'present', 'absent', 'half_day']; // leave (L) comes only from approved leave, never cycled manually
-    var marks = { '': '—', present: 'P', absent: 'A', half_day: 'H', on_leave: 'L' };
-    var classes = { '': 'att-blank', present: 'att-p', absent: 'att-a', half_day: 'att-h', on_leave: 'att-l' };
+    var order = ['', 'present', 'late', 'absent', 'half_day']; // leave (L) comes only from approved leave, never cycled manually
+    var marks = { '': '—', present: 'P', late: 'Lt', absent: 'A', half_day: 'H', on_leave: 'L' };
+    var classes = { '': 'att-blank', present: 'att-p', late: 'att-h', absent: 'att-a', half_day: 'att-h', on_leave: 'att-l' };
 
     function recount(row) {
-        var p = 0, a = 0, h = 0, l = 0;
+        var p = 0, a = 0, h = 0, l = 0, lt = 0;
         row.querySelectorAll('.att-cell').forEach(function (c) {
             if (c.dataset.status === 'present') p++;
             else if (c.dataset.status === 'absent') a++;
             else if (c.dataset.status === 'half_day') h++;
+            else if (c.dataset.status === 'late') lt++;
             else if (c.dataset.status === 'on_leave' || c.dataset.status === 'leave') l++;
         });
         row.querySelector('.att-sum-p').textContent = p;
         row.querySelector('.att-sum-a').textContent = a;
         row.querySelector('.att-sum-h').textContent = h;
+        var ltEl = row.querySelector('.att-sum-late');
+        if (ltEl) ltEl.textContent = lt;
         var lEl = row.querySelector('.att-sum-l');
         if (lEl) lEl.textContent = l;
     }
@@ -602,6 +619,7 @@ if ($viewMode === 'matrix') {
                 $p = (int)($sum['present'] ?? 0);
                 $a = (int)($sum['absent'] ?? 0);
                 $h = (int)($sum['half_day'] ?? 0);
+                $lt = (int)($sum['late'] ?? 0);
                 $l = (int)($sum['on_leave'] ?? 0);
                 
                 $cellBg = $isSelected ? 'rgba(46,125,50,0.12)' : 'var(--card)';
@@ -613,11 +631,12 @@ if ($viewMode === 'matrix') {
                 echo '<a href="?view=roster&date=' . $dateStr . '&cal_month=' . $calMonth . '&cal_year=' . $calYear . '&dept_id=' . $deptFilter . '" class="btn secondary" style="padding:1px 6px;font-size:10px">Open →</a>';
                 echo '</div>';
                 
-                if ($p > 0 || $a > 0 || $h > 0 || $l > 0) {
+                if ($p > 0 || $a > 0 || $h > 0 || $l > 0 || $lt > 0) {
                     echo '<div style="font-size:11px;display:flex;flex-direction:column;gap:2px">';
                     if ($p > 0) echo '<span style="color:#2e7d32;font-weight:600">🟢 ' . $p . ' present</span>';
                     if ($a > 0) echo '<span style="color:#b3261e;font-weight:600">🔴 ' . $a . ' absent</span>';
                     if ($h > 0) echo '<span style="color:#e65100">🟡 ' . $h . ' half-day</span>';
+                    if ($lt > 0) echo '<span style="color:#ef6c00">🟠 ' . $lt . ' late</span>';
                     if ($l > 0) echo '<span style="color:#1565c0;font-weight:600">🏖️ ' . $l . ' leave</span>';
                     echo '</div>';
                 } else {

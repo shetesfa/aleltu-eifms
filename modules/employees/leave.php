@@ -35,7 +35,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             log_activity('employees', $decision, 'leave_requests', $leaveId, "Leave {$decision} by " . $uName);
             flash(current_locale() === 'am' ? ($decision === 'approve' ? '✓ የፈቃድ ጥያቄው ጸድቋል፤ ወደ መገኘት መዝገብ ተላልፏል!' : '✕ የፈቃድ ጥያቄው ውድቅ ተደርጓል!') : ('Leave request ' . $decision . 'd.'));
         } else {
-            $newId = leave_request_create((int)$_POST['employee_id'], $_POST['start_date'], $_POST['end_date'], $_POST['reason'] ?? '');
+            $newId = leave_request_create((int)$_POST['employee_id'], $_POST['start_date'], $_POST['end_date'], $_POST['reason'] ?? '', $_POST['leave_type'] ?? 'annual');
             log_activity('employees', 'create', 'leave_requests', $newId, "Leave {$_POST['start_date']} to {$_POST['end_date']}");
             // Notify HR
             notify_role('hr_officer', 'New Leave Request', 'A new leave request has been submitted and requires approval.', BASE_URL . '/modules/employees/leave.php');
@@ -72,6 +72,13 @@ $actorRole = current_user()['role'] ?? current_user()['role_name'] ?? '';
             <div class="form-group"><label><?= current_locale() === 'am' ? 'የመጀመሪያ ቀን *' : 'Start Date *' ?></label><input type="date" name="start_date" required></div>
             <div class="form-group"><label><?= current_locale() === 'am' ? 'የማብቂያ ቀን *' : 'End Date *' ?></label><input type="date" name="end_date" required></div>
         </div>
+            <div class="form-group"><label><?= current_locale() === 'am' ? 'የፈቃድ አይነት' : 'Leave Type' ?></label>
+                <select name="leave_type">
+                    <option value="annual"><?= current_locale() === 'am' ? 'የዓመት ፈቃድ (ከቀሪ ይቆረጣል)' : 'Annual (deducts balance)' ?></option>
+                    <option value="medical"><?= current_locale() === 'am' ? 'የህክምና ፈቃድ' : 'Medical' ?></option>
+                    <option value="other"><?= current_locale() === 'am' ? 'ሌላ' : 'Other' ?></option>
+                </select>
+            </div>
         <div class="form-group"><label><?= current_locale() === 'am' ? 'የፈቃድ ምክንያት' : 'Reason' ?></label><input type="text" name="reason" placeholder="<?= current_locale() === 'am' ? 'ለምሳሌ፡ የዓመት ፈቃድ ወይም የህክምና' : 'e.g. Annual leave or medical' ?>"></div>
         <button class="btn" type="submit"><?= current_locale() === 'am' ? 'ጥያቄውን አስገባ' : 'Submit Request' ?></button>
     </form>
@@ -86,6 +93,7 @@ $actorRole = current_user()['role'] ?? current_user()['role_name'] ?? '';
                     <th><?= h(t('common.name', 'Employee')) ?></th>
                     <th><?= current_locale() === 'am' ? 'የፈቃድ ቀናት (ኢትዮጵያ)' : 'Dates' ?></th>
                     <th><?= current_locale() === 'am' ? 'ቀናት ብዛት' : 'Days' ?></th>
+                    <th><?= current_locale() === 'am' ? 'የፈቃድ ቀሪ' : 'Balance Remaining' ?></th>
                     <th><?= current_locale() === 'am' ? 'ምክንያት' : 'Reason' ?></th>
                     <th><?= h(t('common.status', 'Status')) ?></th>
                     <th><?= h(t('common.actions', 'Decide')) ?></th>
@@ -102,7 +110,10 @@ $actorRole = current_user()['role'] ?? current_user()['role_name'] ?? '';
                     <tr>
                         <td><strong><?= h($l['full_name']) ?></strong> (<code><?= h($l['employee_number']) ?></code>)</td>
                         <td style="white-space:nowrap">📅 <?= eth_date($l['start_date']) ?> → <?= eth_date($l['end_date']) ?></td>
-                        <td><?= (int) $l['leave_days'] ?> <?= current_locale() === 'am' ? 'ቀን' : ((int) $l['leave_days'] === 1 ? 'day' : 'days') ?></td>
+                        <td><?= (int) $l['leave_days'] ?> <?= current_locale() === 'am' ? 'ቀን' : ((int) $l['leave_days'] === 1 ? 'day' : 'days') ?><?php if (!empty($l['leave_type'])): ?> <small class="text-muted">(<?= h($l['leave_type']) ?>)</small><?php endif; ?></td>
+                        <td><?php $lb = leave_balance((int)$l['employee_id'], (int)substr($l['start_date'],0,4)); ?>
+                            <strong><?= rtrim(rtrim(number_format($lb['remaining'],1),'0'),'.') ?></strong> / <?= rtrim(rtrim(number_format($lb['entitlement'],1),'0'),'.') ?>
+                            <small class="text-muted">(<?= current_locale() === 'am' ? 'የተጠቀመ' : 'used' ?> <?= rtrim(rtrim(number_format($lb['used'],1),'0'),'.') ?>)</small></td>
                         <td><?= h($l['reason'] ?: '—') ?></td>
                         <td><span class="badge <?= $l['status']==='approved'?'active':($l['status']==='rejected'?'sold':'dry') ?>"><?= h($stText) ?></span></td>
                         <td>
@@ -125,7 +136,7 @@ $actorRole = current_user()['role'] ?? current_user()['role_name'] ?? '';
                         </td>
                     </tr>
                 <?php endforeach; ?>
-                <?php if (empty($leaves)): ?><tr><td colspan="6" class="text-muted"><?= h(t('common.no_records', 'No leave requests yet.')) ?></td></tr><?php endif; ?>
+                <?php if (empty($leaves)): ?><tr><td colspan="7" class="text-muted"><?= h(t('common.no_records', 'No leave requests yet.')) ?></td></tr><?php endif; ?>
             </tbody>
         </table>
     </div>

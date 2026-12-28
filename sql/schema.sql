@@ -527,7 +527,7 @@ CREATE TABLE attendance (
     attendance_date DATE NOT NULL,
     check_in_at DATETIME NULL,
     check_out_at DATETIME NULL,
-    status ENUM('present','absent','on_leave','half_day') NOT NULL DEFAULT 'present',
+    status ENUM('present','absent','on_leave','half_day','late') NOT NULL DEFAULT 'present',
     notes TEXT NULL,
     recorded_by INT NULL,
     UNIQUE KEY uniq_att (employee_id, attendance_date),
@@ -541,6 +541,7 @@ CREATE TABLE leave_requests (
     end_date DATE NOT NULL,
     reason VARCHAR(255) NULL,
     status ENUM('pending','manager_approved','approved','rejected') NOT NULL DEFAULT 'pending',
+    leave_type ENUM('annual','medical','other') NOT NULL DEFAULT 'annual',
     FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -721,6 +722,7 @@ CREATE TABLE fin_payslips (
     tax_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     pension_employee DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     pension_employer DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+    loan_deduction DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     deductions DECIMAL(12,2) NOT NULL DEFAULT 0.00,
     net_pay DECIMAL(12,2) NOT NULL,
     total_paid DECIMAL(12,2) NOT NULL DEFAULT 0.00,

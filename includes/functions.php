@@ -1051,10 +1051,10 @@ function employee_register(array $data): int
 function attendance_mark(int $employeeId, string $date, string $status): void
 {
     $am = current_locale() === 'am';
-    if (!in_array($status, ['present', 'absent', 'half_day'], true)) {
+    if (!in_array($status, ['present', 'absent', 'half_day', 'late'], true)) {
         throw new InvalidArgumentException($am
             ? 'የመገኘት ሁኔታ present / absent / half_day ብቻ መሆን አለበት፤ የፈቃድ (on_leave) ቀን የሚመዘገበው የፈቃድ ጥያቄ ሲጸድቅ ብቻ ነው።'
-            : 'Attendance status must be present, absent or half_day; on_leave is recorded only when a leave request is approved.');
+            : 'Attendance status must be present, absent, half_day or late; on_leave is recorded only when a leave request is approved.');
     }
     if (!hr_valid_date($date) || $date > date('Y-m-d')) {
         throw new InvalidArgumentException($am ? 'የመገኘት ቀን ትክክለኛ እና ወደፊት ያልሆነ መሆን አለበት።' : 'Attendance date must be a valid date and not in the future.');
@@ -1077,7 +1077,7 @@ function attendance_mark(int $employeeId, string $date, string $status): void
 
     // check_in_at only for days actually worked; cleared on re-mark to absent.
     $checkIn = null;
-    if ($status === 'present' || $status === 'half_day') {
+    if ($status === 'present' || $status === 'half_day' || $status === 'late') {
         $checkIn = ($date === date('Y-m-d')) ? date('Y-m-d H:i:s') : $date . ' 08:00:00';
     }
     $stmt = db()->prepare(
@@ -1100,6 +1100,7 @@ function attendance_month_summary(int $year, int $month): array
                 SUM(status = 'present') AS present,
                 SUM(status = 'absent') AS absent,
                 SUM(status = 'half_day') AS half_day,
+                SUM(status = 'late') AS late,
                 SUM(status = 'on_leave') AS on_leave
          FROM attendance
          WHERE YEAR(attendance_date) = ? AND MONTH(attendance_date) = ?
@@ -1130,7 +1131,7 @@ function leave_has_overlap(int $employeeId, string $start, string $end, ?int $ex
     return (int) $stmt->fetchColumn() > 0;
 }
 
-function leave_request_create(int $employeeId, string $start, string $end, string $reason): int
+function leave_request_create(int $employeeId, string $start, string $end, string $reason, string $leaveType = 'annual'): int
 {
     $am = current_locale() === 'am';
     if (!hr_valid_date($start) || !hr_valid_date($end)) {
@@ -1155,8 +1156,14 @@ function leave_request_create(int $employeeId, string $start, string $end, strin
     if (leave_has_overlap($employeeId, $start, $end)) {
         throw new RuntimeException($am ? 'ይህ ሰራተኛ በነዚህ ቀናት የተደራረበ የጸደቀ ወይም በመጠባበቅ ላይ ያለ የፈቃድ ጥያቄ አለው (BR-E01)።' : 'This employee already has an overlapping approved or pending leave request (BR-E01).');
     }
-    $stmt = db()->prepare("INSERT INTO leave_requests (employee_id, start_date, end_date, reason, status) VALUES (?, ?, ?, ?, 'pending')");
-    $stmt->execute([$employeeId, $start, $end, $reason ?: null]);
+    if (!in_array($leaveType, ['annual', 'medical', 'other'], true)) $leaveType = 'annual';
+    try {
+        $stmt = db()->prepare("INSERT INTO leave_requests (employee_id, start_date, end_date, reason, status, leave_type) VALUES (?, ?, ?, ?, 'pending', ?)");
+        $stmt->execute([$employeeId, $start, $end, $reason ?: null, $leaveType]);
+    } catch (Throwable) { // leave_type arrives with sql/024
+        $stmt = db()->prepare("INSERT INTO leave_requests (employee_id, start_date, end_date, reason, status) VALUES (?, ?, ?, ?, 'pending')");
+        $stmt->execute([$employeeId, $start, $end, $reason ?: null]);
+    }
     $id = (int) db()->lastInsertId();
     log_activity('employee', 'create', 'leave_requests', $id, "Leave requested {$start} to {$end}");
     return $id;
@@ -2345,6 +2352,7 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
     $stmtAtt = db()->prepare(
         "SELECT
             SUM(status = 'present') AS present_cnt,
+            SUM(status = 'late') AS late_cnt,
             SUM(status = 'half_day') AS half_cnt,
             SUM(status IN ('on_leave', 'leave')) AS leave_cnt,
             SUM(status = 'absent') AS absent_cnt,
@@ -2356,6 +2364,7 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
     $att = $stmtAtt->fetch();
 
     $presentCnt = (int)($att['present_cnt'] ?? 0);
+    $lateCnt    = (int)($att['late_cnt'] ?? 0);
     $halfCnt    = (int)($att['half_cnt'] ?? 0);
     $leaveCnt   = (int)($att['leave_cnt'] ?? 0);
     $absentCnt  = (int)($att['absent_cnt'] ?? 0);
@@ -2426,7 +2435,7 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
     // f) Net Pay
     $totalDeductions = round($taxAmount + $pensionEmp + $loanDeduction, 2);
     $netPay = max(0.0, round($grossPay - $totalDeductions, 2));
-    $daysWorked = $presentCnt + $leaveCnt + ($halfCnt * 0.5);
+    $daysWorked = $presentCnt + $lateCnt + $leaveCnt + ($halfCnt * 0.5);
 
     return [
         'base_salary' => $baseSalary,
@@ -2438,6 +2447,12 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
         'pension_employee' => $pensionEmp,
         'pension_employer' => $pensionOrg,
         'loan_deduction' => $loanDeduction,
+        'earned_basic' => $earnedBasic,
+        'prorated_basic' => $proratedBasic,
+        'absence_deduction' => $absenceDeduction,
+        'overlap_days' => $overlapDays,
+        'period_days' => $periodDays,
+        'late_days' => $lateCnt,
         'loan_allocations' => $loanAllocations,
         'deductions' => $totalDeductions,
         'net_pay' => $netPay,
@@ -2453,6 +2468,50 @@ function payroll_build_slip_values(array $run, array $emp, int $runId): array
  * same helper, so these rows are always a preview, never final. Loan
  * deductions show in the preview but no repayment is written here.
  */
+function payroll_has_loan_deduction_column(): bool
+{
+    static $has = null;
+    if ($has === null) {
+        try {
+            $has = (bool) db()->query(
+                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'fin_payslips'
+                   AND COLUMN_NAME = 'loan_deduction'"
+            )->fetchColumn();
+        } catch (Throwable) { $has = false; }
+    }
+    return $has;
+}
+
+/** Leave balance (computed, never stored): entitlement - approved annual days in year. */
+function leave_balance(int $employeeId, ?int $year = null): array
+{
+    $year = $year ?? (int) date('Y');
+    $entitlement = 16.0;
+    try {
+        $st = db()->prepare("SELECT annual_leave_days FROM employees WHERE id = ?");
+        $st->execute([$employeeId]);
+        $v = $st->fetchColumn();
+        if ($v !== false && $v !== null) $entitlement = (float) $v;
+    } catch (Throwable) { /* column arrives with sql/024 */ }
+    $used = 0.0; $pending = 0.0;
+    try {
+        $hasType = (bool) db()->query("SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='leave_requests' AND COLUMN_NAME='leave_type'")->fetchColumn();
+        $typeCond = $hasType ? "AND COALESCE(leave_type,'annual') = 'annual'" : '';
+        foreach (['approved' => 'used', 'pending' => 'pending'] as $status => $key) {
+            $st = db()->prepare(
+                "SELECT COALESCE(SUM(DATEDIFF(LEAST(end_date, ?), GREATEST(start_date, ?)) + 1),0)
+                 FROM leave_requests WHERE employee_id = ? AND status = ? {$typeCond}
+                   AND end_date >= ? AND start_date <= ?"
+            );
+            $st->execute(["{$year}-12-31", "{$year}-01-01", $employeeId, $status, "{$year}-01-01", "{$year}-12-31"]);
+            $$key = (float) $st->fetchColumn();
+        }
+    } catch (Throwable $e) { error_log('leave_balance failed: ' . $e->getMessage()); }
+    return ['entitlement' => $entitlement, 'used' => $used, 'pending' => $pending,
+            'remaining' => $entitlement - $used, 'year' => $year];
+}
+
 function payroll_generate_draft_slips(int $runId): void
 {
     $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
@@ -2460,17 +2519,21 @@ function payroll_generate_draft_slips(int $runId): void
     foreach (payroll_eligible_employees($run['period_start'], $run['period_end']) as $emp) {
         $v = payroll_build_slip_values($run, $emp, $runId);
         if ($v['existing_slip_id']) continue; // slip already exists (e.g. bonus added)
+        $loanCol = payroll_has_loan_deduction_column() ? ', loan_deduction' : '';
+        $loanPh  = payroll_has_loan_deduction_column() ? ', ?' : '';
+        $params = [
+            $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
+            $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
+            $v['deductions'], $v['net_pay'], $v['net_pay']
+        ];
+        if (payroll_has_loan_deduction_column()) $params[] = $v['loan_deduction'];
         db()->prepare(
             "INSERT INTO fin_payslips (
                 payroll_run_id, employee_id, base_salary, daily_rate, days_present,
                 gross_pay, allowances, tax_amount, pension_employee, pension_employer,
-                deductions, net_pay, total_paid, remaining_balance
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?)"
-        )->execute([
-            $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
-            $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
-            $v['deductions'], $v['net_pay'], $v['net_pay']
-        ]);
+                deductions, net_pay, total_paid, remaining_balance{$loanCol}
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?{$loanPh})"
+        )->execute($params);
     }
 }
 
@@ -2547,31 +2610,39 @@ function payroll_finalize(int $runId): void
             $remaining = max(0.0, round($v['net_pay'] - $v['total_paid'], 2));
 
             if ($v['existing_slip_id']) {
+                $loanSet = payroll_has_loan_deduction_column() ? ', loan_deduction = ?' : '';
+                $updParams = [
+                    $v['base_salary'], $v['daily_rate'], $v['days_present'],
+                    $v['gross_pay'], $v['allowances'], $v['tax_amount'],
+                    $v['pension_employee'], $v['pension_employer'], $v['deductions'],
+                    $v['net_pay'], $remaining,
+                ];
+                if (payroll_has_loan_deduction_column()) $updParams[] = $v['loan_deduction'];
+                $updParams[] = $v['existing_slip_id'];
                 db()->prepare("
                     UPDATE fin_payslips SET
                         base_salary = ?, daily_rate = ?, days_present = ?,
                         gross_pay = ?, allowances = ?, tax_amount = ?,
                         pension_employee = ?, pension_employer = ?, deductions = ?,
-                        net_pay = ?, remaining_balance = ?
+                        net_pay = ?, remaining_balance = ?{$loanSet}
                     WHERE id = ?
-                ")->execute([
-                    $v['base_salary'], $v['daily_rate'], $v['days_present'],
-                    $v['gross_pay'], $v['allowances'], $v['tax_amount'],
-                    $v['pension_employee'], $v['pension_employer'], $v['deductions'],
-                    $v['net_pay'], $remaining, $v['existing_slip_id']
-                ]);
+                ")->execute($updParams);
             } else {
+                $loanCol = payroll_has_loan_deduction_column() ? ', loan_deduction' : '';
+                $loanPh  = payroll_has_loan_deduction_column() ? ', ?' : '';
+                $insParams = [
+                    $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
+                    $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
+                    $v['deductions'], $v['net_pay'], $remaining
+                ];
+                if (payroll_has_loan_deduction_column()) $insParams[] = $v['loan_deduction'];
                 db()->prepare(
                     "INSERT INTO fin_payslips (
                         payroll_run_id, employee_id, base_salary, daily_rate, days_present,
                         gross_pay, allowances, tax_amount, pension_employee, pension_employer,
-                        deductions, net_pay, total_paid, remaining_balance
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?)"
-                )->execute([
-                    $runId, $emp['id'], $v['base_salary'], $v['daily_rate'], $v['days_present'],
-                    $v['gross_pay'], $v['allowances'], $v['tax_amount'], $v['pension_employee'], $v['pension_employer'],
-                    $v['deductions'], $v['net_pay'], $remaining
-                ]);
+                        deductions, net_pay, total_paid, remaining_balance{$loanCol}
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?{$loanPh})"
+                )->execute($insParams);
             }
 
             // Book the loan deduction as repayments (finalize only).
@@ -3630,6 +3701,7 @@ function dispatch_push_to_pos(int $dispatchId, float $deliveredQuantity, string 
 
 function notifications_unread_count(): int
 {
+  try {
     $user   = current_user();
     if (!$user) return 0;
     $userId = (int) $user['id'];
@@ -3661,6 +3733,12 @@ function notifications_unread_count(): int
     );
     $stmt->execute([$userId, $roleId, $userId]);
     return (int) $stmt->fetchColumn();
+  } catch (Throwable $e) {
+    // Header badge must never 500 every page if notifications tables /
+    // target_* columns are not migrated yet (Dec 28 dairy page 500).
+    error_log('notifications_unread_count failed: ' . $e->getMessage());
+    return 0;
+  }
 }
 
 function notifications_recent(int $limit = 5): array
