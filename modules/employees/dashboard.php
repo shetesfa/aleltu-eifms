@@ -2,17 +2,33 @@
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
 require_role(['super_admin', 'general_manager', 'hr_officer']);
+if (function_exists('employee_leave_status_sync')) {
+    employee_leave_status_sync();
+}
 require_once __DIR__ . '/../../includes/header.php';
 
-// HR KPIs
-$totalEmployees = (int) db()->query("SELECT COUNT(*) FROM employees WHERE status = 'active'")->fetchColumn();
+// HR KPIs. Denominator = everyone currently employed (active + on_leave);
+// numerator = present + 0.5*half_day among that same group, capped so the
+// rate can never exceed 100%.
+$totalEmployees = (int) db()->query("SELECT COUNT(*) FROM employees WHERE status IN ('active', 'on_leave')")->fetchColumn();
+// On-leave today is derived from approved leave covering today, not from
+// a possibly stale employee status flag.
 $onLeaveEmployees = (int) db()->query(
-    "SELECT COUNT(DISTINCT e.id) FROM employees e
-     LEFT JOIN leave_requests lr ON lr.employee_id = e.id AND lr.status = 'approved' AND CURDATE() BETWEEN lr.start_date AND lr.end_date
-     WHERE e.status != 'terminated' AND (e.status = 'on_leave' OR lr.id IS NOT NULL)"
+    "SELECT COUNT(DISTINCT lr.employee_id) FROM leave_requests lr
+     JOIN employees e ON e.id = lr.employee_id
+     WHERE lr.status = 'approved' AND CURDATE() BETWEEN lr.start_date AND lr.end_date
+       AND e.status IN ('active', 'on_leave')"
 )->fetchColumn();
 $pendingLeaveReqs = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status = 'pending'")->fetchColumn();
-$todayPresent = (int) db()->query("SELECT COUNT(DISTINCT employee_id) FROM attendance WHERE attendance_date = CURDATE() AND status = 'present'")->fetchColumn();
+$todayPresent = (float) db()->query(
+    "SELECT COALESCE(SUM(CASE WHEN a.status = 'present' THEN 1 WHEN a.status = 'half_day' THEN 0.5 ELSE 0 END), 0)
+     FROM attendance a
+     JOIN employees e ON e.id = a.employee_id
+     WHERE a.attendance_date = CURDATE() AND e.status IN ('active', 'on_leave')"
+)->fetchColumn();
+$todayPresent = min($todayPresent, (float) $totalEmployees);
+$presentRate = $totalEmployees > 0 ? min(100.0, ($todayPresent / $totalEmployees) * 100) : 0.0;
+$todayPresentLabel = rtrim(rtrim(number_format($todayPresent, 1), '0'), '.');
 
 // Pending Leave Requests Table
 $pendingLeaves = db()->query(
@@ -55,7 +71,7 @@ $recentAtt = db()->query(
     </div>
     <div class="kpi">
         <div class="label"><?= current_locale() === 'am' ? 'ዛሬ የተገኙ' : 'Present Today' ?></div>
-        <div class="value" style="color:var(--primary)"><?= $todayPresent ?> <span style="font-size:13px;color:var(--text-muted)">/ <?= $totalEmployees ?></span></div>
+        <div class="value" style="color:var(--primary)"><?= $todayPresentLabel ?> <span style="font-size:13px;color:var(--text-muted)">/ <?= $totalEmployees ?> (<?= number_format($presentRate, 1) ?>%)</span></div>
     </div>
     <div class="kpi">
         <div class="label"><?= h(t('emp.on_leave', 'On Approved Leave')) ?></div>

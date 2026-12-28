@@ -25,10 +25,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($totalAmount <= 0) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የኮንትራቱ ጠቅላላ ዋጋ ከ 0 በላይ መሆን አለበት።' : 'Total contract amount must be greater than zero.');
             }
+            if ($endDate !== null && $endDate < $startDate) {
+                throw new InvalidArgumentException(current_locale() === 'am' ? 'የኮንትራቱ የማብቂያ ቀን ከመነሻ ቀኑ በፊት ሊሆን አይችልም።' : 'Contract end date cannot be before its start date.');
+            }
             $empChk = db()->prepare("SELECT status FROM employees WHERE id = ?");
             $empChk->execute([$empId]);
             $empSt = $empChk->fetchColumn();
-            if (!$empSt || in_array($empSt, ['terminated', 'inactive'], true)) {
+            if (!$empSt || !in_array($empSt, ['active', 'on_leave'], true)) {
                 throw new RuntimeException(current_locale() === 'am' ? 'ለተሰናበተ ወይም ንቁ ላልሆነ ሰራተኛ ኮንትራት መመዝገብ አይቻልም።' : 'Cannot register a contract for an inactive or terminated employee.');
             }
 
@@ -66,7 +69,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             // Lock contract row to prevent concurrent overpayment
             $cStmt = db()->prepare("
-                SELECT c.*, e.full_name AS employee_name,
+                SELECT c.*, e.full_name AS employee_name, e.status AS employee_status,
                        COALESCE((SELECT SUM(amount) FROM fin_contract_payments WHERE contract_id = c.id), 0) AS already_paid
                 FROM fin_employee_contracts c
                 JOIN employees e ON e.id = c.employee_id
@@ -77,6 +80,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             if (!$contract || $contract['status'] !== 'active') {
                 throw new RuntimeException(current_locale() === 'am' ? 'ንቁ የኮንትራት መረጃ አልተገኘም።' : 'Active contract not found.');
+            }
+            if (in_array($contract['employee_status'] ?? '', ['terminated', 'inactive'], true)) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ለተሰናበተ ወይም ንቁ ላልሆነ ሰራተኛ የኮንትራት ክፍያ መፈጸም አይቻልም።' : 'Cannot pay a contract for a terminated or inactive employee.');
             }
 
             $remaining = (float)$contract['total_amount'] - (float)$contract['already_paid'];
@@ -128,7 +134,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash(current_locale() === 'am' ? "✓ የ {$payAmount} ETB የኮንትራት ክፍያ በተሳካ ሁኔታ ተፈጽሟል! (ከደመወዝ ውጭ ተመዝግቧል)" : 'Contract payment recorded successfully.');
         } elseif (isset($_POST['close_contract'])) {
             $cId = (int)$_POST['contract_id'];
-            db()->prepare("UPDATE fin_employee_contracts SET status = 'completed' WHERE id = ?")->execute([$cId]);
+            $cStmt = db()->prepare(
+                "SELECT c.*, COALESCE((SELECT SUM(amount) FROM fin_contract_payments WHERE contract_id = c.id), 0) AS already_paid
+                 FROM fin_employee_contracts c WHERE c.id = ?"
+            );
+            $cStmt->execute([$cId]);
+            $contract = $cStmt->fetch();
+            if (!$contract) {
+                throw new RuntimeException(current_locale() === 'am' ? 'የኮንትራት መረጃ አልተገኘም።' : 'Contract not found.');
+            }
+            if (($contract['status'] ?? '') !== 'active') {
+                throw new RuntimeException(current_locale() === 'am' ? 'ይህ ኮንትራት አስቀድሞ ተዘግቷል።' : 'This contract is already closed.');
+            }
+            $remainder = round((float)$contract['total_amount'] - (float)$contract['already_paid'], 2);
+            if ($remainder > 0.01) {
+                throw new RuntimeException(current_locale() === 'am'
+                    ? "ኮንትራቱን መዝጋት አይቻልም፦ ገና ያልተከፈለ ቀሪ ሂሳብ " . number_format($remainder, 2) . " ETB አለ። መጀመሪያ ክፍያውን ይፈጽሙ።"
+                    : "Cannot close contract: " . number_format($remainder, 2) . " ETB is still unpaid.");
+            }
+            db()->prepare("UPDATE fin_employee_contracts SET status = 'completed' WHERE id = ? AND status = 'active'")->execute([$cId]);
+            log_activity('finance', 'update', 'fin_employee_contracts', $cId, "Closed contract #{$cId} ({$contract['contract_title']}) as completed; remainder 0");
             flash('✓ የኮንትራት ስራው እንደተጠናቀቀ ተመዝግቧል።');
         }
 
@@ -143,7 +168,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 require_once __DIR__ . '/../../includes/header.php';
 
 // Employees list for contract registration
-$employees = db()->query("SELECT id, full_name, employee_number, department_id FROM employees WHERE status != 'terminated' ORDER BY full_name ASC")->fetchAll();
+$employees = db()->query("SELECT id, full_name, employee_number, department_id FROM employees WHERE status IN ('active', 'on_leave') ORDER BY full_name ASC")->fetchAll();
 
 // Bank accounts
 $bankAccounts = db()->query("SELECT id, bank_name, account_type, account_number FROM fin_bank_accounts ORDER BY id ASC")->fetchAll();

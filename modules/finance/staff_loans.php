@@ -20,13 +20,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($empId <= 0 || $amount <= 0) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'እባክዎ ትክክለኛ ሰራተኛ እና የገንዘብ መጠን ያስገቡ።' : 'Please select employee and valid amount.');
             }
+            if (!in_array($loanType, ['salary_advance', 'staff_loan'], true)) {
+                throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የብድር ዓይነት ይምረጡ።' : 'Invalid loan type.');
+            }
+            if ($monthlyDed <= 0 || $monthlyDed > $amount) {
+                throw new InvalidArgumentException(current_locale() === 'am'
+                    ? 'በየወሩ ከደመወዝ የሚቆረጠው መጠን ከ 0 በላይ እና ከብድሩ ጠቅላላ መጠን ያልበለጠ መሆን አለበት።'
+                    : 'Monthly deduction must be greater than 0 and no more than the loan amount.');
+            }
+            if ($issueDate > date('Y-m-d')) {
+                throw new InvalidArgumentException(current_locale() === 'am' ? 'ብድሩ የተሰጠበት ቀን ወደፊት (ወደሚመጣ ቀን) ሊሆን አይችልም።' : 'Issue date cannot be in the future.');
+            }
 
             // Fetch employee and verify active/on_leave status
             $empStmt = db()->prepare("SELECT full_name, employee_number, status FROM employees WHERE id = ?");
             $empStmt->execute([$empId]);
             $emp = $empStmt->fetch();
             if (!$emp) throw new RuntimeException('Employee not found.');
-            if (in_array($emp['status'], ['terminated', 'inactive'], true)) {
+            if (!in_array($emp['status'], ['active', 'on_leave'], true)) {
                 throw new RuntimeException(current_locale() === 'am' ? 'ለተሰናበተ ወይም ንቁ ላልሆነ ሰራተኛ ብድር መስጠት አይቻልም።' : 'Cannot issue a loan to an inactive or terminated employee.');
             }
 
@@ -147,7 +158,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 require_once __DIR__ . '/../../includes/header.php';
 
-$employees = db()->query("SELECT id, full_name, employee_number, job_title FROM employees WHERE status != 'terminated' ORDER BY full_name ASC")->fetchAll();
+$employees = db()->query("SELECT id, full_name, employee_number, job_title FROM employees WHERE status IN ('active', 'on_leave') ORDER BY full_name ASC")->fetchAll();
 $bankAccounts = db()->query("SELECT id, bank_name, account_type, account_number FROM fin_bank_accounts ORDER BY id ASC")->fetchAll();
 
 $filterStatus = $_GET['status'] ?? 'active';
@@ -264,7 +275,7 @@ foreach ($allLoans as $al) {
 
             <div class="form-group" style="margin-bottom:12px">
                 <label style="font-size:12.5px;font-weight:700">📅 የተሰጠበት ቀን *</label>
-                <input type="date" name="issue_date" value="<?= date('Y-m-d') ?>" required style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)">
+                <input type="date" name="issue_date" value="<?= date('Y-m-d') ?>" max="<?= date('Y-m-d') ?>" required style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)">
             </div>
 
             <div class="form-group" style="margin-bottom:12px">
@@ -278,9 +289,9 @@ foreach ($allLoans as $al) {
             </div>
 
             <div class="form-group" style="margin-bottom:12px">
-                <label style="font-size:12.5px;font-weight:700">📉 በየወሩ ከደመወዝ የሚቆረጥ (Monthly Deduction)</label>
-                <input type="number" step="0.01" min="0" name="monthly_deduction" value="0.00" style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)">
-                <small class="text-muted" style="font-size:11px">በአንድ ጊዜ የሚመለስ ከሆነ 0 ያድርጉት።</small>
+                <label style="font-size:12.5px;font-weight:700">📉 በየወሩ ከደመወዝ የሚቆረጥ (Monthly Deduction) *</label>
+                <input type="number" step="0.01" min="0.01" name="monthly_deduction" required placeholder="0.00" style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)">
+                <small class="text-muted" style="font-size:11px">ከ 0 በላይ እና ከብድሩ መጠን ያልበለጠ መሆን አለበት፤ በአንድ ጊዜ የሚመለስ ከሆነ የብድሩን ሙሉ መጠን ያስገቡ።</small>
             </div>
 
             <div class="form-group" style="margin-bottom:14px">

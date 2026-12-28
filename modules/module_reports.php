@@ -122,24 +122,25 @@ if (($_GET['export'] ?? '') === 'csv') {
 
         case 'payroll':
             fputcsv($out, ['Run Period', 'Employee', 'Emp No', 'Dept', 'Base Salary', 'Days Present', 'Net Pay', 'Total Paid', 'Remaining', 'Status']);
-            $rows = db()->prepare("SELECT CONCAT(r.period_start,' to ',r.period_end), e.full_name, e.employee_number, d.name AS dept_name, 
-                                          p.base_salary, p.days_present, p.net_pay, p.total_paid, (p.net_pay - p.total_paid), r.status
-                                   FROM fin_payslips p 
-                                   JOIN employees e ON e.id = p.employee_id 
+            $rows = db()->prepare("SELECT CONCAT(r.period_start,' to ',r.period_end), e.full_name, e.employee_number, d.name AS dept_name,
+                                          p.base_salary, p.days_present, p.net_pay, p.total_paid, GREATEST(p.net_pay - p.total_paid, 0), r.status
+                                   FROM fin_payslips p
+                                   JOIN employees e ON e.id = p.employee_id
                                    LEFT JOIN departments d ON d.id = e.department_id
-                                   JOIN fin_payroll_runs r ON r.id = p.payroll_run_id 
-                                   WHERE r.period_start <= ? AND r.period_end >= ? 
+                                   JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
+                                   WHERE r.status = 'finalized' AND r.period_start <= ? AND r.period_end >= ?
                                    ORDER BY r.id DESC, e.full_name");
             $rows->execute([$to, $from]);
             foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
             break;
 
         case 'employees':
-            fputcsv($out, ['Emp No', 'Full Name', 'Department', 'Job Title', 'Present Days', 'Absent Days', 'On Leave Days']);
-            $rows = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title, 
-                                          COUNT(CASE WHEN a.status IN ('present','half_day') THEN 1 END) AS present_days, 
-                                          COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days, 
-                                          COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days 
+            fputcsv($out, ['Emp No', 'Full Name', 'Department', 'Job Title', 'Present Days', 'Half Days', 'Absent Days', 'On Leave Days']);
+            $rows = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title,
+                                          COUNT(CASE WHEN a.status = 'present' THEN 1 END) AS present_days,
+                                          COUNT(CASE WHEN a.status = 'half_day' THEN 1 END) AS half_days,
+                                          COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days,
+                                          COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days
                                    FROM employees e 
                                    LEFT JOIN departments d ON d.id = e.department_id 
                                    LEFT JOIN attendance a ON a.employee_id = e.id AND a.attendance_date BETWEEN ? AND ? 
@@ -442,25 +443,28 @@ elseif ($mod === 'warehouse'):
 <?php
 // ---- 4. PAYROLL & SALARIES REPORT ----
 elseif ($mod === 'payroll'):
-    $stmt = db()->prepare("SELECT r.period_start, r.period_end, r.status AS run_status, e.full_name, e.employee_number, d.name AS department, 
-                                  p.base_salary, p.daily_rate, p.days_present, p.net_pay, p.total_paid, (p.net_pay - p.total_paid) AS remaining 
-                           FROM fin_payslips p 
-                           JOIN employees e ON e.id = p.employee_id 
+    // Finalized runs only: draft previews must not inflate salary totals.
+    $stmt = db()->prepare("SELECT r.period_start, r.period_end, r.status AS run_status, p.employee_id, e.full_name, e.employee_number, d.name AS department,
+                                  p.base_salary, p.daily_rate, p.days_present, p.net_pay, p.total_paid, GREATEST(p.net_pay - p.total_paid, 0) AS remaining
+                           FROM fin_payslips p
+                           JOIN employees e ON e.id = p.employee_id
                            LEFT JOIN departments d ON d.id = e.department_id
-                           JOIN fin_payroll_runs r ON r.id = p.payroll_run_id 
-                           WHERE r.period_start <= ? AND r.period_end >= ? 
+                           JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
+                           WHERE r.status = 'finalized' AND r.period_start <= ? AND r.period_end >= ?
                            ORDER BY r.id DESC, e.full_name");
     $stmt->execute([$to, $from]);
     $payRows = $stmt->fetchAll();
     $totalNet     = array_sum(array_column($payRows, 'net_pay'));
     $totalPaid    = array_sum(array_column($payRows, 'total_paid'));
-    $totalRemain  = array_sum(array_map(fn($r) => $r['net_pay'] - $r['total_paid'], $payRows));
+    // Per-slip clamp: one overpaid slip must not hide another's balance.
+    $totalRemain  = array_sum(array_map(fn($r) => max(0.0, (float)$r['net_pay'] - (float)$r['total_paid']), $payRows));
+    $staffCount   = count(array_unique(array_column($payRows, 'employee_id')));
 ?>
 <div class="kpi-row" style="margin-bottom:16px">
     <div class="kpi" style="border-left:4px solid var(--primary)"><div class="label">💳 <?= current_locale()==='am'?'ጠቅላላ የተጣራ ደመወዝ':'Total Net Salaries' ?></div><div class="value"><?= number_format($totalNet, 2) ?> ETB</div></div>
     <div class="kpi" style="border-left:4px solid #2e7d32"><div class="label">💵 <?= current_locale()==='am'?'የተከፈለ ደመወዝ':'Total Disbursed' ?></div><div class="value" style="color:#2e7d32"><?= number_format($totalPaid, 2) ?> ETB</div></div>
     <div class="kpi" style="border-left:4px solid <?= $totalRemain > 0 ? '#b3261e' : '#2e7d32' ?>"><div class="label">⏳ <?= current_locale()==='am'?'ያልተከፈለ ቀሪ ደመወዝ':'Unpaid Salaries' ?></div><div class="value" style="color:<?= $totalRemain > 0 ? '#b3261e' : '#2e7d32' ?>"><?= number_format($totalRemain, 2) ?> ETB</div></div>
-    <div class="kpi" style="border-left:4px solid #1565c0"><div class="label">👥 <?= current_locale()==='am'?'የሰራተኞች ብዛት':'Staff Count' ?></div><div class="value"><?= count($payRows) ?></div></div>
+    <div class="kpi" style="border-left:4px solid #1565c0"><div class="label">👥 <?= current_locale()==='am'?'የሰራተኞች ብዛት':'Staff Count' ?></div><div class="value"><?= $staffCount ?></div></div>
 </div>
 <div class="card">
     <h3>💼 <?= current_locale() === 'am' ? 'የደመወዝ ክፍያ ዙሮች ዝርዝር ሪፖርት' : 'Payroll Ledger Summary' ?></h3>
@@ -468,7 +472,7 @@ elseif ($mod === 'payroll'):
         <thead><tr><th><?= current_locale()==='am'?'ክፍለ-ጊዜ (ኢትዮጵያ)':'Period' ?></th><th><?= current_locale()==='am'?'ሰራተኛ':'Employee' ?></th><th><?= current_locale()==='am'?'መለያ':'Emp No' ?></th><th><?= current_locale()==='am'?'ክፍል':'Dept' ?></th><th><?= current_locale()==='am'?'ተመን':'Daily Rate' ?></th><th><?= current_locale()==='am'?'ቀን':'Days' ?></th><th><?= current_locale()==='am'?'የተጣራ':'Net Pay' ?></th><th><?= current_locale()==='am'?'የተከፈለ':'Paid' ?></th><th><?= current_locale()==='am'?'ቀሪ':'Balance' ?></th><th><?= current_locale()==='am'?'ሁኔታ':'Status' ?></th></tr></thead>
         <tbody>
         <?php foreach ($payRows as $r): ?>
-            <?php $rem = (float)$r['net_pay'] - (float)$r['total_paid']; ?>
+            <?php $rem = max(0.0, (float)$r['net_pay'] - (float)$r['total_paid']); ?>
             <tr>
                 <td style="font-size:12px;white-space:nowrap"><?= h(eth_date($r['period_start']) . ' — ' . eth_date($r['period_end'])) ?></td>
                 <td><strong><?= h($r['full_name']) ?></strong></td>
@@ -490,10 +494,11 @@ elseif ($mod === 'payroll'):
 <?php
 // ---- 5. STAFF & ATTENDANCE REPORT ----
 elseif ($mod === 'employees'):
-    $stmt = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title, 
-                                  COUNT(CASE WHEN a.status IN ('present','half_day') THEN 1 END) AS present_days, 
-                                  COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days, 
-                                  COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days, 
+    $stmt = db()->prepare("SELECT e.employee_number, e.full_name, d.name AS department, e.job_title,
+                                  COUNT(CASE WHEN a.status = 'present' THEN 1 END) AS present_days,
+                                  COUNT(CASE WHEN a.status = 'half_day' THEN 1 END) AS half_days,
+                                  COUNT(CASE WHEN a.status = 'absent' THEN 1 END) AS absent_days,
+                                  COUNT(CASE WHEN a.status = 'on_leave' THEN 1 END) AS leave_days,
                                   COUNT(a.id) AS total_days 
                            FROM employees e 
                            LEFT JOIN departments d ON d.id = e.department_id
@@ -507,29 +512,39 @@ elseif ($mod === 'employees'):
 <div class="card">
     <h3>👥 <?= current_locale() === 'am' ? 'የሰራተኞች የስራ መገኘት አፈጻጸም' : 'Staff Attendance Performance' ?> — <?= eth_date($from) ?> <?= current_locale() === 'am' ? 'እስከ' : 'to' ?> <?= eth_date($to) ?></h3>
     <table>
-        <thead><tr><th><?= current_locale()==='am'?'መለያ ቁጥር':'Emp No' ?></th><th><?= current_locale()==='am'?'ሙሉ ስም':'Full Name' ?></th><th><?= current_locale()==='am'?'የስራ ክፍል':'Department' ?></th><th><?= current_locale()==='am'?'የስራ መደብ':'Job Title' ?></th><th><?= current_locale()==='am'?'የተገኙበት ቀን':'Present Days' ?></th><th><?= current_locale()==='am'?'የቀሩበት ቀን':'Absent Days' ?></th><th><?= current_locale()==='am'?'በፈቃድ (Leave)':'On Leave' ?></th><th><?= current_locale()==='am'?'የመገኘት ምጣኔ':'Attendance Rate' ?></th></tr></thead>
+        <thead><tr><th><?= current_locale()==='am'?'መለያ ቁጥር':'Emp No' ?></th><th><?= current_locale()==='am'?'ሙሉ ስም':'Full Name' ?></th><th><?= current_locale()==='am'?'የስራ ክፍል':'Department' ?></th><th><?= current_locale()==='am'?'የስራ መደብ':'Job Title' ?></th><th><?= current_locale()==='am'?'የተገኙበት ቀን':'Present Days' ?></th><th><?= current_locale()==='am'?'ግማሽ ቀን':'Half Days' ?></th><th><?= current_locale()==='am'?'የቀሩበት ቀን':'Absent Days' ?></th><th><?= current_locale()==='am'?'በፈቃድ (Leave)':'On Leave' ?></th><th><?= current_locale()==='am'?'የመገኘት ምጣኔ':'Attendance Rate' ?></th></tr></thead>
         <tbody>
         <?php foreach ($empRows as $r): ?>
-            <?php $rateDenom = (int)$r['present_days'] + (int)$r['absent_days']; $pct = $rateDenom > 0 ? round($r['present_days'] / $rateDenom * 100, 1) : 100; // approved leave days do not lower the attendance rate ?>
+            <?php
+            // Half day counts half; approved leave is excluded entirely.
+            // No attendance records at all = unknown (—), never 100%.
+            $rateDenom = (int)$r['present_days'] + (int)$r['absent_days'] + (int)$r['half_days'];
+            $pct = $rateDenom > 0 ? round(((int)$r['present_days'] + 0.5 * (int)$r['half_days']) / $rateDenom * 100, 1) : null;
+            ?>
             <tr>
                 <td><code><?= h($r['employee_number']) ?></code></td>
                 <td><strong><?= h($r['full_name']) ?></strong></td>
                 <td><?= h($r['department'] ?: '—') ?></td>
                 <td><?= h($r['job_title'] ?: '—') ?></td>
                 <td><span class="badge milking"><?= (int)$r['present_days'] ?> days</span></td>
+                <td><?= $r['half_days'] > 0 ? '<span class="badge dry">'.((int)$r['half_days']).'</span>' : '0' ?></td>
                 <td><?= $r['absent_days'] > 0 ? '<span class="badge sold">'.((int)$r['absent_days']).'</span>' : '0' ?></td>
                 <td><?= $r['leave_days'] > 0 ? '<span class="badge dry">'.((int)$r['leave_days']).'</span>' : '0' ?></td>
                 <td>
+                    <?php if ($pct === null): ?>
+                        <span class="text-muted">—</span>
+                    <?php else: ?>
                     <div style="display:flex;align-items:center;gap:8px">
                         <div style="background:#dfe5dd;border-radius:4px;height:8px;width:100px">
                             <div style="background:var(--primary);height:8px;border-radius:4px;width:<?= min(100, $pct) ?>%"></div>
                         </div>
                         <strong><?= $pct ?>%</strong>
                     </div>
+                    <?php endif; ?>
                 </td>
             </tr>
         <?php endforeach; ?>
-        <?php if (empty($empRows)): ?><tr><td colspan="8" class="text-muted">No staff attendance data found.</td></tr><?php endif; ?>
+        <?php if (empty($empRows)): ?><tr><td colspan="9" class="text-muted">No staff attendance data found.</td></tr><?php endif; ?>
         </tbody>
     </table>
 </div>

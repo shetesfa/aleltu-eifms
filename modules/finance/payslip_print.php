@@ -14,7 +14,10 @@ if (empty($_GET['id']) || (int)$_GET['id'] <= 0) {
 
 $slipId = (int)$_GET['id'];
 $stmt = db()->prepare(
-    "SELECT p.*, e.user_id AS employee_user_id, e.full_name, e.employee_number, e.department_id, d.name AS department_name, e.job_title, e.base_salary,
+    // p.base_salary is the snapshot taken for this run; e.base_salary is
+    // the employee's CURRENT salary and must not overwrite it (PDO keeps
+    // the later duplicate column), so alias the snapshot explicitly.
+    "SELECT p.*, p.base_salary AS slip_base_salary, e.user_id AS employee_user_id, e.full_name, e.employee_number, e.department_id, d.name AS department_name, e.job_title,
             r.period_start, r.period_end, r.status AS run_status,
             u.name AS approved_by_name
      FROM fin_payslips p
@@ -40,6 +43,13 @@ $isFinanceOrMgmt = has_role(['super_admin', 'general_manager', 'finance_officer'
 if (!$isOwner && !$isFinanceOrMgmt) {
     http_response_code(403);
     die('<h2>403 Forbidden</h2><p>' . (current_locale() === 'am' ? 'ይህን የደመወዝ ወረቀት ለማየት ፈቃድ የለዎትም።' : 'You do not have permission to view this payslip.') . '</p>');
+}
+
+// The owner may only print a FINALIZED slip; draft figures are previews
+// that can still change. SA/GM/finance/hr may print any status.
+if ($isOwner && !$isFinanceOrMgmt && ($slip['run_status'] ?? '') !== 'finalized') {
+    http_response_code(403);
+    die('<h2>403 Forbidden</h2><p>' . (current_locale() === 'am' ? 'ይህ የደመወዝ ወረቀት ገና አልጸደቀም (Draft)፤ ከጸደቀ በኋላ ማተም ይችላሉ።' : 'This payslip is not finalized yet; you can print it once payroll is finalized.') . '</p>');
 }
 ?>
 <!DOCTYPE html>
@@ -119,7 +129,7 @@ th { background: #f5f5f5; font-weight: 600; font-size: 12px; }
     <table>
         <thead><tr><th><?= current_locale() === 'am' ? 'ዝርዝር መግለጫ' : 'Description' ?></th><th style="text-align:right"><?= current_locale() === 'am' ? 'መጠን (ብር)' : 'Amount (ETB)' ?></th></tr></thead>
         <tbody>
-            <tr><td><?= h(t('payroll.base_salary', 'Base Monthly Salary')) ?></td><td style="text-align:right"><?= number_format($slip['base_salary'] ?? 0, 2) ?></td></tr>
+            <tr><td><?= h(t('payroll.base_salary', 'Base Monthly Salary')) ?></td><td style="text-align:right"><?= number_format($slip['slip_base_salary'] ?? 0, 2) ?></td></tr>
             <tr><td><?= h(t('payroll.daily_rate', 'Daily Rate')) ?></td><td style="text-align:right"><?= number_format($slip['daily_rate'] ?? 0, 2) ?></td></tr>
             <tr><td><?= current_locale() === 'am' ? 'የተሰላበት የስራ/የፈቃድ ቀናት' : 'Days Present / Worked' ?></td><td style="text-align:right"><?= (float)$slip['days_present'] ?> <?= current_locale() === 'am' ? 'ቀናት' : 'day(s)' ?></td></tr>
             <?php if (!empty($slip['allowances']) && (float)$slip['allowances'] > 0): ?>
@@ -130,8 +140,11 @@ th { background: #f5f5f5; font-weight: 600; font-size: 12px; }
             <!-- Deductions breakdown -->
             <tr><td style="color:#b3261e;padding-left:14px">• <?= current_locale() === 'am' ? 'የሰራተኛ የጡረታ መዋጮ (7% - አዋጅ 715/2003)' : 'Employee Pension (7%)' ?></td><td style="text-align:right;color:#b3261e">-<?= number_format($slip['pension_employee'] ?? 0, 2) ?></td></tr>
             <tr><td style="color:#b3261e;padding-left:14px">• <?= current_locale() === 'am' ? 'የስራ ግብር (Income Tax - አዋጅ 979/2008)' : 'Employment Income Tax (Proc. 979/2016)' ?></td><td style="text-align:right;color:#b3261e">-<?= number_format($slip['tax_amount'] ?? 0, 2) ?></td></tr>
-            <?php 
-            $otherDed = (float)($slip['deductions'] ?? 0) - ((float)($slip['pension_employee'] ?? 0) + (float)($slip['tax_amount'] ?? 0));
+            <?php $loanDed = (float)($slip['loan_deduction'] ?? 0); if ($loanDed > 0.01): ?>
+            <tr><td style="color:#b3261e;padding-left:14px">• <?= current_locale() === 'am' ? 'የሰራተኛ ብድር / ቅድመ ክፍያ ተቀናሽ' : 'Staff Loan / Advance Deduction' ?></td><td style="text-align:right;color:#b3261e">-<?= number_format($loanDed, 2) ?></td></tr>
+            <?php endif; ?>
+            <?php
+            $otherDed = (float)($slip['deductions'] ?? 0) - ((float)($slip['pension_employee'] ?? 0) + (float)($slip['tax_amount'] ?? 0) + $loanDed);
             if ($otherDed > 0.01):
             ?>
             <tr><td style="color:#b3261e;padding-left:14px">• <?= current_locale() === 'am' ? 'ሌሎች ተቀናሾች' : 'Other Deductions' ?></td><td style="text-align:right;color:#b3261e">-<?= number_format($otherDed, 2) ?></td></tr>

@@ -11,8 +11,49 @@ function current_user(): ?array
     return $_SESSION['user'] ?? null;
 }
 
+// Revalidate a logged-in session against the DB once per request: a user
+// who was blocked, demoted/promoted, or whose linked employee record was
+// terminated/inactivated after login must not keep the old session rights.
+// No-op when nobody is logged in yet, so the login and 2FA-pending flows
+// (which only set pending_2fa_user_id) are untouched.
+function session_revalidate_user(): void
+{
+    static $done = false;
+    if ($done || empty($_SESSION['user']['id'])) {
+        return;
+    }
+    $done = true;
+    try {
+        $stmt = db()->prepare(
+            "SELECT u.id, u.name, u.email, u.role_id, u.is_active, u.locale, u.theme,
+                    r.name AS role, r.name AS role_name,
+                    EXISTS (
+                        SELECT 1 FROM employees e
+                        WHERE e.user_id = u.id AND e.status IN ('terminated', 'inactive')
+                    ) AS employee_blocked
+             FROM users u JOIN roles r ON r.id = u.role_id
+             WHERE u.id = ? LIMIT 1"
+        );
+        $stmt->execute([(int)$_SESSION['user']['id']]);
+        $row = $stmt->fetch();
+    } catch (Throwable) {
+        return; // DB hiccup: do not log everyone out over a transient error.
+    }
+    if (!$row || (int)$row['is_active'] === 0 || (int)$row['employee_blocked'] === 1) {
+        logout();
+        session_start();
+        flash(current_locale() === 'am'
+            ? 'አካውንትዎ ታግዷል ወይም የሰራተኛ መዝገብዎ ተቋርጧል፤ እባክዎ እንደገና ይግቡ።'
+            : 'Your account has been blocked or your employee record ended. Please sign in again.', 'error');
+        return;
+    }
+    unset($row['is_active'], $row['employee_blocked']);
+    $_SESSION['user'] = array_merge($_SESSION['user'], $row);
+}
+
 function require_login(): void
 {
+    session_revalidate_user();
     if (!current_user()) {
         header('Location: ' . url('/modules/auth/login.php'));
         exit;

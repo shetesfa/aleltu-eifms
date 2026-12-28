@@ -96,11 +96,18 @@ $grossMargin = $totalRevenue > 0 ? ($grossProfit / $totalRevenue) * 100 : 0.0;
 // 8,500 + 25,000). Non-owner withdrawals are shown below operating
 // profit; owner_drawing is equity (never a P&L expense) and is shown
 // as a memo line only.
+// Staff loans / salary advances are receivables, NOT operating expenses:
+// staff_loans.php mirrors each issue into fin_expenses under the exact
+// categories 'የደመወዝ ቅድመ ክፍያ (Salary Advance)' / 'የሰራተኛ ብድር (Staff Loan)'.
+// Counting them here AND the finalized payroll gross double-counted the
+// money. Exclude those categories (shown as a memo line below instead).
+$loanExpenseFilter = "category NOT LIKE '%(Salary Advance)%' AND category NOT LIKE '%(Staff Loan)%'";
 $expStmt = db()->prepare(
     "SELECT category, unit_tag, COALESCE(SUM(amount), 0) AS total_amount, COUNT(id) AS tx_count
      FROM fin_expenses
      WHERE status IN ('approved', 'paid')
        AND (withdrawal_type IS NULL OR withdrawal_type = '' OR withdrawal_type = 'operating_expense')
+       AND {$loanExpenseFilter}
        AND expense_date BETWEEN ? AND ?
      GROUP BY category
      ORDER BY total_amount DESC"
@@ -144,6 +151,18 @@ $odStmt->execute([$dateFrom, $dateTo]);
 $ownerDrawingRow = $odStmt->fetch();
 $totalOwnerDrawing = (float)($ownerDrawingRow['total_amount'] ?? 0);
 
+// 3d. STAFF LOANS / ADVANCES ISSUED (receivable, never a P&L expense — memo)
+$loanStmt = db()->prepare(
+    "SELECT COALESCE(SUM(amount), 0) AS total_amount, COUNT(id) AS tx_count
+     FROM fin_expenses
+     WHERE status IN ('approved', 'paid')
+       AND (category LIKE '%(Salary Advance)%' OR category LIKE '%(Staff Loan)%')
+       AND expense_date BETWEEN ? AND ?"
+);
+$loanStmt->execute([$dateFrom, $dateTo]);
+$loanRow = $loanStmt->fetch();
+$totalLoansIssued = (float)($loanRow['total_amount'] ?? 0);
+
 // 4. PAYROLL / SALARIES EXPENSE (Gross salaries + 11% Employer Pension contribution)
 // 2026-11-28 (error-hunt): the SUM used to add "+ ps.allowances", but
 // gross_pay ALREADY includes allowances (gross = earnedBasic + allowances),
@@ -160,12 +179,16 @@ $payStmt->execute([$dateFrom, $dateTo, $dateFrom, $dateTo]);
 $totalPayroll = (float)$payStmt->fetchColumn();
 
 // 5. OTHER INFLOWS & OUTFLOWS (Non-transfer operating inflows excluding dispatches and opening balance)
+// Loan repayments are the return of a receivable, not income: exclude
+// them by source table and by the exact category staff_loans.php books
+// ('የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ'). The salary was already expensed
+// gross via payroll, so counting the repayment inflated profit.
 $otherInStmt = db()->prepare(
     "SELECT category, COALESCE(SUM(amount), 0) AS total
      FROM fin_transactions
      WHERE direction = 'inflow'
-       AND category NOT IN ('internal_transfer', 'transfer', 'opening_balance')
-       AND (source_table IS NULL OR source_table != 'dist_dispatches')
+       AND category NOT IN ('internal_transfer', 'transfer', 'opening_balance', 'የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ')
+       AND (source_table IS NULL OR source_table NOT IN ('dist_dispatches', 'fin_staff_loan_repayments', 'fin_staff_loans'))
        AND transaction_date BETWEEN ? AND ?
      GROUP BY category"
 );
@@ -175,6 +198,16 @@ $totalOtherIn = 0.0;
 foreach ($otherInRows as $oi) {
     $totalOtherIn += (float)$oi['total'];
 }
+
+$repayStmt = db()->prepare(
+    "SELECT COALESCE(SUM(amount), 0) AS total
+     FROM fin_transactions
+     WHERE direction = 'inflow'
+       AND (category = 'የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ' OR source_table = 'fin_staff_loan_repayments')
+       AND transaction_date BETWEEN ? AND ?"
+);
+$repayStmt->execute([$dateFrom, $dateTo]);
+$totalLoanRepayments = (float)$repayStmt->fetchColumn();
 
 $otherOutStmt = db()->prepare(
     "SELECT category, COALESCE(SUM(amount), 0) AS total
@@ -206,6 +239,7 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
     $revenueRows = $cogsRows = $expenseRows = $withdrawalRows = $otherInRows = $otherOutRows = [];
     $totalRevenue = $totalCogs = $grossProfit = $grossMargin = 0.0;
     $totalExpenses = $totalWithdrawals = $totalOwnerDrawing = 0.0;
+    $totalLoansIssued = $totalLoanRepayments = 0.0;
     $totalPayroll = $totalOtherIn = $totalOtherOut = 0.0;
     $totalOpEx = $operatingProfit = $netProfit = $netMargin = 0.0;
 }
@@ -526,6 +560,25 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
                 <?= number_format($netProfit, 2) ?> ETB
             </td>
         </tr>
+        <?php if ($totalLoansIssued > 0 || $totalLoanRepayments > 0): ?>
+        <!-- Staff loans/advances: receivable movements, never P&L — memo only -->
+        <tr style="font-style:italic;color:var(--text-muted)">
+            <td colspan="2" style="padding:8px 24px;font-size:13px">
+                📝 <?= current_locale() === 'am' ? 'ለሰራተኞች የተሰጠ ብድር/ቅድመ ክፍያ (ወጪ አይደለም — የሚመለስ ገንዘብ)' : 'Staff loans/advances issued (not an expense — receivable)' ?>
+            </td>
+            <td style="text-align:right;padding:8px 12px;font-size:14px">
+                (<?= number_format($totalLoansIssued, 2) ?>)
+            </td>
+        </tr>
+        <tr style="font-style:italic;color:var(--text-muted)">
+            <td colspan="2" style="padding:8px 24px;font-size:13px">
+                📝 <?= current_locale() === 'am' ? 'የሰራተኛ ብድር መመለሻ (ገቢ አይደለም — የዕዳ መመለስ)' : 'Staff loan repayments received (not income — receivable returned)' ?>
+            </td>
+            <td style="text-align:right;padding:8px 12px;font-size:14px">
+                <?= number_format($totalLoanRepayments, 2) ?>
+            </td>
+        </tr>
+        <?php endif; ?>
         <?php if ($totalOwnerDrawing > 0): ?>
         <!-- Owner drawings: equity, never a P&L expense — memo only -->
         <tr style="font-style:italic;color:var(--text-muted)">

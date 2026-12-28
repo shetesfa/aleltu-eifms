@@ -22,7 +22,7 @@ $unlinkedUsers = db()->query(
      FROM users u
      JOIN roles r ON r.id = u.role_id
      LEFT JOIN employees e ON e.user_id = u.id
-     WHERE e.id IS NULL AND u.is_active = 1
+     WHERE e.id IS NULL AND u.is_active = 1 AND r.name != 'super_admin'
      ORDER BY u.name ASC"
 )->fetchAll();
 $autoEmpNum = employee_generate_number();

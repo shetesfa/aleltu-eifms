@@ -1,21 +1,32 @@
 <?php
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
-require_role(['super_admin', 'general_manager', 'hr_officer']);
+require_login();
 
-$empId = (int) ($_GET['id'] ?? 0);
-$emp = $empId > 0 ? db()->query("SELECT id, full_name, employee_number, photo_path FROM employees WHERE id = {$empId}")->fetch() : null;
-if (!$emp) {
-    $firstId = db()->query("SELECT id FROM employees WHERE status != 'terminated' ORDER BY id ASC LIMIT 1")->fetchColumn();
-    if ($firstId) {
-        $empId = (int)$firstId;
-        $emp = db()->query("SELECT id, full_name, employee_number, photo_path FROM employees WHERE id = {$empId}")->fetch();
-    } else {
-        flash('No employee records found.', 'error');
-        header('Location: ' . BASE_URL . '/modules/employees/list.php');
-        exit;
-    }
+$isHr = has_role(['super_admin', 'general_manager', 'hr_officer']);
+if ($isHr) {
+    // HR may change any employee's photo, but the id must be explicit and
+    // valid — never default to the first employee (POST included).
+    $empId = (int) ($_GET['id'] ?? 0);
+} else {
+    // A linked employee may change only their own photo; any id in the
+    // URL is ignored and their own record is forced.
+    $ownStmt = db()->prepare("SELECT id FROM employees WHERE user_id = ? LIMIT 1");
+    $ownStmt->execute([(int) current_user()['id']]);
+    $empId = (int) ($ownStmt->fetchColumn() ?: 0);
 }
+$emp = null;
+if ($empId > 0) {
+    $empStmt = db()->prepare("SELECT id, full_name, employee_number, photo_path FROM employees WHERE id = ?");
+    $empStmt->execute([$empId]);
+    $emp = $empStmt->fetch() ?: null;
+}
+if (!$emp) {
+    flash(current_locale() === 'am' ? 'ሰራተኛው አልተገኘም።' : 'Employee not found.', 'error');
+    header('Location: ' . BASE_URL . ($isHr ? '/modules/employees/list.php' : '/modules/employees/self_service.php'));
+    exit;
+}
+$backUrl = BASE_URL . ($isHr ? '/modules/employees/id_card.php?id=' . $empId : '/modules/employees/self_service.php');
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
@@ -34,7 +45,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($saved) {
             flash(t('idc.photo_updated', 'Photo updated successfully.'));
-            header("Location: " . BASE_URL . "/modules/employees/id_card.php?id={$empId}");
+            header('Location: ' . $backUrl);
             exit;
         } else {
             flash('Please choose an image file to upload.', 'error');
@@ -50,7 +61,7 @@ require_once __DIR__ . '/../../includes/header.php';
         <h2 class="mt-0" style="margin-bottom:4px"><?= h(t('idc.change_photo_title', 'Change Photo')) ?> — <?= h($emp['full_name']) ?></h2>
         <span class="text-muted"><?= h($emp['employee_number']) ?></span>
     </div>
-    <a href="<?= BASE_URL ?>/modules/employees/id_card.php?id=<?= (int) $empId ?>" class="btn secondary">← <?= h(t('idc.back_to_id', 'Back to ID Card')) ?></a>
+    <a href="<?= h($backUrl) ?>" class="btn secondary">← <?= $isHr ? h(t('idc.back_to_id', 'Back to ID Card')) : (current_locale() === 'am' ? 'ወደ የግል ገጼ ተመለስ' : 'Back to My Portal') ?></a>
 </div>
 
 <div class="card" style="max-width:520px;margin:0 auto;box-shadow:0 8px 24px rgba(0,0,0,0.06);border-radius:12px;">
@@ -96,7 +107,7 @@ require_once __DIR__ . '/../../includes/header.php';
 
         <div style="margin-top:20px;display:flex;gap:10px">
             <button class="btn" type="submit" id="saveBtn" disabled style="flex:1;padding:12px;font-size:15px">💾 <?= h(t('idc.save_photo', 'Save Photo')) ?></button>
-            <a href="<?= BASE_URL ?>/modules/employees/id_card.php?id=<?= (int) $empId ?>" class="btn secondary" style="padding:12px 18px"><?= h(t('idc.cancel', 'Cancel')) ?></a>
+            <a href="<?= h($backUrl) ?>" class="btn secondary" style="padding:12px 18px"><?= h(t('idc.cancel', 'Cancel')) ?></a>
         </div>
     </form>
 </div>
