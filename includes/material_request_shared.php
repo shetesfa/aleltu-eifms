@@ -13,22 +13,65 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
     require_once __DIR__ . '/auth.php';
     require_role(['general_manager', $roleName]);
 
-    $dept = db()->prepare("SELECT id, name FROM departments WHERE code = ?");
-    $dept->execute([$deptCode]);
-    $dept = $dept->fetch();
+    // Department lookup must never 500 the page (Dec 28 live: dairy
+    // "feed_requests" returned HTTP 500). The old code threw an uncaught
+    // RuntimeException when the seed department row was missing -- e.g.
+    // after a data cleanup that zeroes tables. Departments are fixed seed
+    // data (sql/schema.sql), so re-create the known row if it is gone, and
+    // otherwise render a plain error page instead of a fatal.
+    $dept = null;
+    try {
+        $deptStmt = db()->prepare("SELECT id, name FROM departments WHERE code = ?");
+        $deptStmt->execute([$deptCode]);
+        $dept = $deptStmt->fetch() ?: null;
+        if (!$dept) {
+            $seedDepts = [
+                'DAIRY'   => ['Dairy Operations', 'dairy'],
+                'POULTRY' => ['Poultry Operations', 'poultry'],
+                'FISH'    => ['Fish Operations', 'fish'],
+            ];
+            if (isset($seedDepts[$deptCode])) {
+                [$seedName, $seedUnit] = $seedDepts[$deptCode];
+                try {
+                    db()->prepare("INSERT INTO departments (name, code, business_unit) VALUES (?, ?, ?)")
+                        ->execute([$seedName, $deptCode, $seedUnit]);
+                } catch (Throwable) {
+                    // business_unit column may not exist on an older schema;
+                    // retry with the core columns only.
+                    db()->prepare("INSERT INTO departments (name, code) VALUES (?, ?)")
+                        ->execute([$seedName, $deptCode]);
+                }
+                $deptStmt->execute([$deptCode]);
+                $dept = $deptStmt->fetch() ?: null;
+            }
+        }
+    } catch (Throwable $e) {
+        error_log('material_request dept lookup failed: ' . $e->getMessage());
+        $dept = null;
+    }
     if (!$dept) {
-        throw new RuntimeException("Department '{$deptCode}' is not set up yet.");
+        require_once __DIR__ . '/header.php';
+        echo '<div class="card"><h2 class="mt-0">' . h(t($pageTitleKey, $pageTitleFallback)) . '</h2>'
+            . '<p>' . h(current_locale() === 'am'
+                ? 'የስራ ክፍሉ ገና አልተዘጋጀም። እባክዎ አስተዳዳሪውን ያሳውቁ።'
+                : "Department '{$deptCode}' is not set up yet. Please tell the administrator.") . '</p></div>';
+        require_once __DIR__ . '/footer.php';
+        return;
     }
     $deptId = (int) $dept['id'];
 
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         csrf_verify();
+        $actorId = (int) (current_user()['id'] ?? 0);
+        // Release the PHP session lock before DB work (see milking.php Dec 28
+        // timeout note); flash is persisted after re-opening below.
+        session_write_close();
         try {
             if (isset($_POST['create_request'])) {
                 $itemType = $_POST['item_selection_type'] ?? 'catalog';
                 $itemId = ($itemType === 'catalog') ? (int) ($_POST['stock_item_id'] ?? 0) : 0;
                 $customItemName = ($itemType === 'custom') ? trim($_POST['custom_item_name'] ?? '') : '';
-                $qty = (float) $_POST['requested_quantity'];
+                $qty = (float) ($_POST['requested_quantity'] ?? 0);
                 $note = trim($_POST['note'] ?? '');
 
                 if ($qty <= 0) {
@@ -38,17 +81,17 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
                     throw new InvalidArgumentException('Please enter the name of the custom material you need.');
                 }
 
-                dept_material_request_create($deptId, $itemId, $qty, current_user()['id'], $customItemName, $note);
-                flash(t('reqs.submitted', 'Material request sent to Storekeeper for stock check.'));
+                dept_material_request_create($deptId, $itemId, $qty, $actorId, $customItemName, $note);
+                $successMsg = t('reqs.submitted', 'Material request sent to Storekeeper for stock check.');
             } elseif (isset($_POST['confirm_received'])) {
-                $reqId = (int) $_POST['request_id'];
+                $reqId = (int) ($_POST['request_id'] ?? 0);
                 $ownChk = db()->prepare("SELECT id FROM dept_material_requests WHERE id = ? AND department_id = ?");
                 $ownChk->execute([$reqId, $deptId]);
                 if (!$ownChk->fetchColumn()) {
                     throw new RuntimeException(current_locale() === 'am' ? 'ይህ የዕቃ ጥያቄ የዚህ የስራ ክፍል አይደለም።' : 'This material request does not belong to your department.');
                 }
-                dept_material_request_confirm_received($reqId, current_user()['id']);
-                flash('✓ Physical receipt confirmed. Material request is now marked as COMPLETED.');
+                dept_material_request_confirm_received($reqId, $actorId);
+                $successMsg = '✓ Physical receipt confirmed. Material request is now marked as COMPLETED.';
             }
             $deptRedirectPath = match ($deptCode) {
                 'DAIRY'   => '/modules/dairy/material_request.php',
@@ -56,14 +99,25 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
                 'FISH'    => '/modules/fish/material_request.php',
                 default   => '/modules/warehouse/requisitions.php',
             };
+            session_start();
+            if (isset($successMsg)) {
+                flash($successMsg);
+            }
+            session_write_close();
             header('Location: ' . BASE_URL . $deptRedirectPath);
             exit;
         } catch (Throwable $e) {
+            session_start();
             flash('Error: ' . $e->getMessage(), 'error');
         }
     }
 
     require_once __DIR__ . '/header.php';
+
+    // Persist consumed flashes + CSRF token, then release the session lock
+    // before page queries/render (see milking.php Dec 28 timeout note).
+    csrf_token();
+    session_write_close();
 
     // Filter catalog items relevant to this department
     $classFilter = match($deptCode) {
@@ -73,12 +127,21 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
         default   => "('feed', 'medicine', 'general', 'equipment', 'spare_parts')"
     };
 
-    $rawItems = db()->query(
-        "SELECT id, name, sku, unit, product_class, department_scope 
-         FROM wh_stock_items 
-         WHERE product_class IN {$classFilter}
-         ORDER BY name"
-    )->fetchAll();
+    // A partially migrated live DB (missing table/column) must degrade to a
+    // visible error card, not an HTTP 500 with no explanation.
+    $pageError = null;
+    try {
+        $rawItems = db()->query(
+            "SELECT id, name, sku, unit, product_class, department_scope
+             FROM wh_stock_items
+             WHERE product_class IN {$classFilter}
+             ORDER BY name"
+        )->fetchAll();
+    } catch (Throwable $e) {
+        error_log('material_request catalog query failed: ' . $e->getMessage());
+        $pageError = $e->getMessage();
+        $rawItems = [];
+    }
 
     // Strict contextual filter by department
     $items = array_values(array_filter($rawItems, function($i) use ($deptCode) {
@@ -94,6 +157,7 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
     }));
 
     // Requests with full tracking
+    try {
     $stmt = db()->prepare(
         "SELECT r.*, i.name AS catalog_name, i.unit, u.name AS requester_name,
                 pr.status AS po_req_status, po.status AS po_status, po.supplier_name
@@ -105,8 +169,13 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
          WHERE r.department_id = ?
          ORDER BY r.created_at DESC LIMIT 30"
     );
-    $stmt->execute([$deptId]);
-    $requests = $stmt->fetchAll();
+        $stmt->execute([$deptId]);
+        $requests = $stmt->fetchAll();
+    } catch (Throwable $e) {
+        error_log('material_request history query failed: ' . $e->getMessage());
+        $pageError = $pageError ?? $e->getMessage();
+        $requests = [];
+    }
     ?>
 
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -115,6 +184,13 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
             <p class="text-muted" style="margin:0"><?= current_locale() === 'am' ? 'የከብት፣ የዶሮ፣ የዓሳ መኖ ወይም ሌሎች አስፈላጊ ቁሳቁሶችን ከመጋዘን ለመጠየቅ እና የጥያቄዎን ሁኔታ ደረጃ በደረጃ ለመከታተል ይጠቀሙ።' : 'Request cattle feed, poultry feeds, fish supplies, or custom items directly from Store.' ?></p>
         </div>
     </div>
+
+    <?php if ($pageError): ?>
+        <div class="card" style="border-left:5px solid #d32f2f;margin-bottom:24px">
+            <strong>⚠️ <?= current_locale() === 'am' ? 'መረጃውን መጫን አልተቻለም።' : 'Could not load material request data.' ?></strong>
+            <div class="text-muted" style="font-size:12px;margin-top:4px"><?= h($pageError) ?></div>
+        </div>
+    <?php endif; ?>
 
     <!-- Direct Dispatches from Warehouse Awaiting Manager Approval / Confirmation -->
     <?php
@@ -146,7 +222,7 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
                             <?php endif; ?>
                             <div class="text-muted" style="font-size:11px;margin-top:2px">📅 የተላከበት ቀን፡ <?= eth_date($dp['created_at']) ?> ⏰ <?= eth_time($dp['created_at']) ?></div>
                         </div>
-                        <form method="post" onsubmit="return confirm('<?= current_locale() === 'am' ? 'ይህንን እቃ በክፍልዎ በአካል መቀበልዎን ያረጋግጣሉ?' : 'Confirm physical receipt of this item?' ?>');" style="margin:0">
+                        <form method="post" onsubmit="if(!confirm('<?= current_locale() === 'am' ? 'ይህንን እቃ በክፍልዎ በአካል መቀበልዎን ያረጋግጣሉ?' : 'Confirm physical receipt of this item?' ?>'))return false;var b=this.querySelector('button[type=submit]');if(b){b.disabled=true;b.style.opacity='0.6';}" style="margin:0">
                             <?= csrf_field() ?>
                             <input type="hidden" name="confirm_received" value="1">
                             <input type="hidden" name="request_id" value="<?= (int)$dp['id'] ?>">
@@ -163,7 +239,7 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
     <!-- Request Form -->
     <div class="card" style="max-width:620px;margin-bottom:24px">
         <h3>➕ <?= h(t('reqs.new_request', 'Submit New Material Request')) ?></h3>
-        <form method="post" id="matReqForm"><?= csrf_field() ?>
+        <form method="post" id="matReqForm" onsubmit="var b=this.querySelector('button[type=submit]');if(b){b.disabled=true;b.style.opacity='0.6';}"><?= csrf_field() ?>
             <input type="hidden" name="create_request" value="1">
             
             <!-- Single intelligent item field (§22): search/select an existing
@@ -285,7 +361,7 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
                                     <strong style="color:#1b5e20">📦 <?= current_locale() === 'am' ? 'ዕቃው ከመጋዘን ተልኳል (' . number_format($r['issued_quantity'], 1) . ' ' . h($r['unit']) . ')' : 'Material has been dispatched by Warehouse (' . number_format($r['issued_quantity'], 1) . ' ' . h($r['unit']) . ')' ?></strong>
                                     <div style="font-size:12px;color:#2e7d32"><?= current_locale() === 'am' ? 'እባክዎ ዕቃው በክፍልዎ መድረሱን በአካል ያረጋግጡና "ተረክቤያለሁ" የሚለውን ይጫኑ።' : 'Please verify physical receipt of goods at your unit and click confirm below.' ?></div>
                                 </div>
-                                <form method="post" onsubmit="return confirm('<?= current_locale() === 'am' ? 'ዕቃውን በክፍልዎ በአካል መቀበልዎን ያረጋግጣሉ?' : 'Confirm you have physically received this material at your department?' ?>');">
+                                <form method="post" onsubmit="if(!confirm('<?= current_locale() === 'am' ? 'ዕቃውን በክፍልዎ በአካል መቀበልዎን ያረጋግጣሉ?' : 'Confirm you have physically received this material at your department?' ?>'))return false;var b=this.querySelector('button[type=submit]');if(b){b.disabled=true;b.style.opacity='0.6';}">
                                     <?= csrf_field() ?>
                                     <input type="hidden" name="confirm_received" value="1">
                                     <input type="hidden" name="request_id" value="<?= (int)$r['id'] ?>">
@@ -304,10 +380,13 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
     </div>
 
     <script>
-    const catalogItemMap = <?= json_encode(array_combine(
-        array_map(fn($i) => mb_strtolower(trim($i['name'])), $items),
-        array_map(fn($i) => (int) $i['id'], $items)
-    ), JSON_UNESCAPED_UNICODE) ?>;
+    const catalogItemMap = <?= json_encode((function () use ($items) {
+        $map = [];
+        foreach ($items as $i) {
+            $map[mb_strtolower(trim((string) ($i['name'] ?? '')))] = (int) $i['id'];
+        }
+        return $map;
+    })(), JSON_UNESCAPED_UNICODE) ?>;
 
     function syncItemSelection() {
         const typed = document.getElementById('itemSearchInput').value.trim();

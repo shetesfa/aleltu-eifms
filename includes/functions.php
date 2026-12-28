@@ -153,7 +153,9 @@ function milking_open_session(string $date, string $type): int
     if ($row) {
         return (int) $row['id'];
     }
-    $stmt = db()->prepare("INSERT INTO dairy_milking_sessions (session_date, session_type, recorded_by) VALUES (?, ?, ?)");
+    // Race-safe: concurrent first views must not fatal on the unique
+    // (session_date, session_type) key.
+    $stmt = db()->prepare("INSERT INTO dairy_milking_sessions (session_date, session_type, recorded_by) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)");
     $stmt->execute([$date, $type, (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)]);
     return (int) db()->lastInsertId();
 }
@@ -303,7 +305,10 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
     $sessionStmt->execute([$sessionId]);
     $session = $sessionStmt->fetch();
     if (!$session) throw new RuntimeException('Milking session not found.');
-    $existing = db()->prepare("SELECT id FROM dairy_milk_transfers WHERE milking_session_id = ? FOR UPDATE");
+    // No FOR UPDATE here: locking a not-yet-existing transfer row takes a
+    // gap lock that stalls concurrent closes (Dec 28 timeout). The session
+    // row lock above + unique key on milking_session_id already serialize.
+    $existing = db()->prepare("SELECT id FROM dairy_milk_transfers WHERE milking_session_id = ?");
     $existing->execute([$sessionId]);
     if ($existing->fetchColumn()) {
         db()->commit();
@@ -342,17 +347,18 @@ function milking_close_and_transfer(int $sessionId, int $warehouseId, int $milkI
             ->execute([$sessionId, $warehouseId, $rawMilkItemId, $userId]);
     }
 
+    db()->commit();
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
+        throw $e;
+    }
+    // Notify after commit: never hold the session-row lock across it.
     if ($netTransfer > 0) {
         notify_targeted(
             'warehouse',
             "Daily milk yield from Dairy ({$netTransfer} Liters net of {$grossTotal}L gross, {$sessionType} session) added to Warehouse inventory.",
             'high', null, 8, null, BASE_URL . '/modules/warehouse/stock.php'
         );
-    }
-    db()->commit();
-    } catch (Throwable $e) {
-        if (db()->inTransaction()) db()->rollBack();
-        throw $e;
     }
 }
 
@@ -506,10 +512,13 @@ function stock_receive(int $warehouseId, int $stockItemId, float $quantity, stri
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
         }
-        // Replenishment resets the low-stock latch (best effort: a notification
-        // problem must never fail a completed receipt).
-        try { check_minimum_stock($warehouseId, $stockItemId); } catch (Throwable) {}
-        log_activity('warehouse', 'create', 'wh_stock_receipts', $batchId, "Received {$quantity} @ unit_cost {$unitCost} ETB into warehouse {$warehouseId} partition {$partitionCode}");
+        if ($ownsTx) {
+            // Replenishment resets the low-stock latch (best effort). Only
+            // when we own the tx: nested callers (milk/egg/fish transfer)
+            // must not hold their row locks across notify/audit writes.
+            try { check_minimum_stock($warehouseId, $stockItemId); } catch (Throwable) {}
+            log_activity('warehouse', 'create', 'wh_stock_receipts', $batchId, "Received {$quantity} @ unit_cost {$unitCost} ETB into warehouse {$warehouseId} partition {$partitionCode}");
+        }
         return $batchId;
     } catch (Throwable $e) {
         if ($ownsTx && db()->inTransaction()) {
@@ -2373,7 +2382,9 @@ function fish_record_mortality(int $fishStockId, string $date, int $count, strin
 // used to sanity-check a harvest doesn't exceed what's actually in the pond.
 function fish_estimated_biomass_kg(array $stock): float
 {
-    $stmt = db()->prepare("SELECT average_weight_g FROM fish_growth_samples WHERE fish_stock_id = ? ORDER BY sample_date DESC LIMIT 1");
+    // id DESC tiebreak: two samples on the same date must resolve
+    // deterministically to the most recently recorded one.
+    $stmt = db()->prepare("SELECT average_weight_g FROM fish_growth_samples WHERE fish_stock_id = ? ORDER BY sample_date DESC, id DESC LIMIT 1");
     $stmt->execute([$stock['id']]);
     $avgWeightG = (float) ($stmt->fetchColumn() ?: 0);
     $liveCount = (int) $stock['stocking_quantity'] - (int) $stock['cumulative_mortality'];
@@ -2428,11 +2439,15 @@ function fish_harvest(int $fishStockId, string $date, float $quantityKg, bool $i
                 : 'Record a growth sample first: harvest cannot be checked without an estimated biomass.');
         }
         $biomass = fish_estimated_biomass_kg($stock);
-        // Cap: 125% of estimated biomass minus what was already harvested.
-        $maxAllowed = round($biomass * 1.25 - (float)($stock['cumulative_harvested_kg'] ?? 0), 2);
+        // Cap: estimated biomass minus what was already harvested. No
+        // tolerance above the estimate — a harvest larger than the fish
+        // actually in the pond is a data-entry error, and crediting it
+        // would create warehouse stock that does not exist.
+        $alreadyHarvested = round((float)($stock['cumulative_harvested_kg'] ?? 0), 2);
+        $maxAllowed = max(0.0, round($biomass - $alreadyHarvested, 2));
         if ($quantityKg > $maxAllowed) {
-            $errAm = "የተሰበሰበው ምርት ({$quantityKg} ኪ.ግ) በኩሬው ውስጥ ካለው የተገመተ የዓሣ ክብደት ({$biomass} ኪ.ግ + 25% ተለዋዋጭነት) በላይ ነው። እባክዎ መጠኑን ያስተካክሉ ወይም አዲስ የእድገት ናሙና ይመዝግቡ።";
-            $errEn = "Harvest of {$quantityKg}kg exceeds the remaining allowed quantity of {$maxAllowed}kg (estimated biomass {$biomass}kg + 25% tolerance, minus already harvested).";
+            $errAm = "የተሰበሰበው ምርት ({$quantityKg} ኪ.ግ) ከቀረው የተፈቀደ መጠን ({$maxAllowed} ኪ.ግ) በላይ ነው። የተገመተው የዓሣ ክብደት {$biomass} ኪ.ግ ሲሆን ቀድሞ {$alreadyHarvested} ኪ.ግ ተሰብስቧል። እባክዎ መጠኑን ያስተካክሉ ወይም አዲስ የእድገት ናሙና ይመዝግቡ።";
+            $errEn = "Harvest of {$quantityKg}kg exceeds the remaining allowed quantity of {$maxAllowed}kg (estimated biomass {$biomass}kg minus {$alreadyHarvested}kg already harvested). Correct the quantity or record a new growth sample.";
             throw new RuntimeException(current_locale() === 'am' ? $errAm : $errEn);
         }
 

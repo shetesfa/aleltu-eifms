@@ -9,49 +9,83 @@ $type = $_GET['type'] ?? (date('H') < 12 ? 'morning' : 'evening');
 if (!in_array($type, ['morning', 'evening'], true)) $type = 'morning';
 
 // Calendar month being displayed (defaults to the month of the selected date).
-$calMonth = (int) ($_GET['cal_month'] ?? date('n', strtotime($date)));
+$calMonth = max(1, min(12, (int) ($_GET['cal_month'] ?? date('n', strtotime($date)))));
 $calYear = (int) ($_GET['cal_year'] ?? date('Y', strtotime($date)));
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
+    // Release the PHP session lock BEFORE the DB work (Dec 28 live timeout:
+    // auth.php session_start() holds the per-session file lock for the whole
+    // request and nothing ever called session_write_close(), so any parallel
+    // same-session request -- a double submit, a second tab, the redirect GET
+    // -- queued behind this one, and this POST queued behind any earlier
+    // still-running request, until the host/proxy timed it out with the
+    // transfer rolled back). $_SESSION stays readable in memory, so
+    // current_user()/require_role() below keep working; the flash is written
+    // after re-opening the session.
+    session_write_close();
     try {
         if (isset($_POST['close_session'])) {
             require_role(['super_admin', 'general_manager', 'dairy_manager']);
-            $sessType = $_POST['close_session_type'] ?? $type;
+            $sessType = in_array($_POST['close_session_type'] ?? '', ['morning', 'evening'], true) ? $_POST['close_session_type'] : $type;
             $sessionId = milking_open_session($date, $sessType);
             $calfLiters = (float) ($_POST['calf_liters'] ?? 0.0);
             $otherLiters = 0.0;
             $notes = trim($_POST['close_notes'] ?? '');
             $milkItemId = (int)(db()->query("SELECT id FROM wh_stock_items WHERE sku = 'MILK-RAW' LIMIT 1")->fetchColumn() ?: 0);
             milking_close_and_transfer($sessionId, resolve_warehouse_for_item($milkItemId), $milkItemId, $calfLiters, $otherLiters, $notes);
-            flash(current_locale() === 'am' ? '✓ የወተት ምርቱ (ጥጃ የጠጣው ተቀንሶ) በተሳካ ሁኔታ ወደ መጋዘን ተልኳል!' : 'Session closed and net milk transferred to Warehouse.');
+            $successMsg = current_locale() === 'am' ? '✓ የወተት ምርቱ (ጥጃ የጠጣው ተቀንሶ) በተሳካ ሁኔታ ወደ መጋዘን ተልኳል!' : 'Session closed and net milk transferred to Warehouse.';
         } else {
             // Guard against future dates
             if ($date > date('Y-m-d')) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የወደፊት ቀን ወተት መመዝገብ አይቻልም።' : 'Cannot record milk for future dates.');
             }
             $sessionId = milking_open_session($date, $type);
-            milking_record_yield($sessionId, (int) $_POST['cow_id'], (float) $_POST['yield_liters'], $_POST['observation'] ?? '');
+            milking_record_yield($sessionId, (int) ($_POST['cow_id'] ?? 0), (float) ($_POST['yield_liters'] ?? 0), $_POST['observation'] ?? '');
             
             // Audit log if date is backdated (past day)
             if ($date < date('Y-m-d')) {
-                log_activity('dairy', 'audit', 'dairy_milk_yield_entries', (int)$_POST['cow_id'], "Backdated milk entry for {$date} submitted on " . date('Y-m-d H:i:s') . " by user #" . current_user()['id']);
+                log_activity('dairy', 'audit', 'dairy_milk_yield_entries', (int)($_POST['cow_id'] ?? 0), "Backdated milk entry for {$date} submitted on " . date('Y-m-d H:i:s') . " by user #" . current_user()['id']);
             }
-            flash(t('dairy.yield_saved', 'Yield recorded.'));
+            $successMsg = t('dairy.yield_saved', 'Yield recorded.');
         }
+        // Re-open the session only to persist the flash, then release the
+        // lock again so the redirect GET is not queued behind this request.
+        session_start();
+        flash($successMsg ?? t('common.saved', 'Saved.'));
+        session_write_close();
         header("Location: " . BASE_URL . "/modules/dairy/milking.php?date={$date}&type={$type}");
         exit;
     } catch (Throwable $e) {
+        session_start();
         flash('Error: ' . $e->getMessage(), 'error');
     }
 }
 require_once __DIR__ . '/../../includes/header.php';
 
-$morningSessionId = milking_open_session($date, 'morning');
-$eveningSessionId = milking_open_session($date, 'evening');
+// Header consumed the flashes and generated the CSRF token; persist both and
+// release the session lock before the page queries/render, so a slow render
+// never blocks the user's next request (see POST note above). csrf_field()
+// below reuses the in-memory token, which is now the stored one.
+csrf_token();
+session_write_close();
 
-$morningClosed = (bool) db()->query("SELECT closed_at FROM dairy_milking_sessions WHERE id = {$morningSessionId}")->fetchColumn();
-$eveningClosed = (bool) db()->query("SELECT closed_at FROM dairy_milking_sessions WHERE id = {$eveningSessionId}")->fetchColumn();
+// Read-only lookup: viewing a day must not WRITE. milking_open_session()
+// INSERTs a session row when missing, so every GET (incl. calendar browsing
+// of empty past/future days) used to create morning+evening rows and take
+// write locks; two concurrent first views could also race the
+// UNIQUE(session_date, session_type) insert. Sessions are created by the
+// POST handlers when milk is actually recorded / the session is closed.
+$sessionRows = [];
+$sessStmt = db()->prepare("SELECT id, session_type, closed_at FROM dairy_milking_sessions WHERE session_date = ?");
+$sessStmt->execute([$date]);
+foreach ($sessStmt->fetchAll() as $row) {
+    $sessionRows[$row['session_type']] = $row;
+}
+$morningSessionId = (int) ($sessionRows['morning']['id'] ?? 0);
+$eveningSessionId = (int) ($sessionRows['evening']['id'] ?? 0);
+$morningClosed = !empty($sessionRows['morning']['closed_at']);
+$eveningClosed = !empty($sessionRows['evening']['closed_at']);
 
 $activeSessionId = ($type === 'morning') ? $morningSessionId : $eveningSessionId;
 $activeClosed = ($type === 'morning') ? $morningClosed : $eveningClosed;
@@ -64,13 +98,13 @@ $morningEntries = db()->prepare(
     "SELECT e.*, c.tag_number, c.name FROM dairy_milk_yield_entries e JOIN dairy_cows c ON c.id = e.cow_id WHERE e.milking_session_id = ? ORDER BY c.tag_number"
 );
 $morningEntries->execute([$morningSessionId]);
-$morningEntries = $morningEntries->fetchAll();
+$morningEntries = $morningSessionId ? $morningEntries->fetchAll() : [];
 
 $eveningEntries = db()->prepare(
     "SELECT e.*, c.tag_number, c.name FROM dairy_milk_yield_entries e JOIN dairy_cows c ON c.id = e.cow_id WHERE e.milking_session_id = ? ORDER BY c.tag_number"
 );
 $eveningEntries->execute([$eveningSessionId]);
-$eveningEntries = $eveningEntries->fetchAll();
+$eveningEntries = $eveningSessionId ? $eveningEntries->fetchAll() : [];
 
 $entries = ($type === 'morning') ? $morningEntries : $eveningEntries;
 
@@ -164,7 +198,7 @@ $nextMonth = $calMonth + 1; $nextYear = $calYear; if ($nextMonth > 12) { $nextMo
             <?php endif; ?>
 
             <?php if (!$activeClosed): ?>
-            <form method="post" style="margin-top:14px;max-width:480px"><?= csrf_field() ?>
+            <form method="post" style="margin-top:14px;max-width:480px" onsubmit="var b=this.querySelector('button[type=submit]');if(b){b.disabled=true;b.style.opacity='0.6';}"><?= csrf_field() ?>
                 <div class="form-group"><label><?= h(t('dairy.cow_tag', 'Cow')) ?> *</label>
                     <select name="cow_id" required style="font-size:15px;padding:8px">
                         <?php foreach ($cows as $c): ?><option value="<?= (int) $c['id'] ?>"><?= h($c['tag_number']) ?> <?= $c['name'] ? '('.h($c['name']).')' : '' ?></option><?php endforeach; ?>
@@ -205,7 +239,7 @@ $nextMonth = $calMonth + 1; $nextYear = $calYear; if ($nextMonth > 12) { $nextMo
                             ? 'ጠቅላላ የተጠለበ፦ <strong>' . number_format($sessionGrossTotal, 1) . ' ሊትር</strong>። ጥጃ የጠጣው ወተት ተቀንሶ የተጣራው ብቻ ወደ መጋዘን ክምችት ይገባል።'
                             : 'Gross Yield: <strong>' . number_format($sessionGrossTotal, 1) . ' L</strong>. Net milk after calf consumption will be transferred to warehouse.' ?>
                     </p>
-                    <form method="post"><?= csrf_field() ?>
+                    <form method="post" onsubmit="if(!confirm('<?= current_locale() === 'am' ? 'የተጣራውን ወተት ወደ መጋዘን መላክ ይፈልጋሉ?' : 'Send net milk to Warehouse?' ?>'))return false;var b=this.querySelector('button[type=submit]');if(b){b.disabled=true;b.style.opacity='0.6';}"><?= csrf_field() ?>
                         <input type="hidden" name="close_session" value="1">
                         <input type="hidden" name="close_session_type" value="<?= h($type) ?>">
                         <div class="form-row" style="display:flex;gap:12px;flex-wrap:wrap">
@@ -218,7 +252,7 @@ $nextMonth = $calMonth + 1; $nextYear = $calYear; if ($nextMonth > 12) { $nextMo
                                 <input type="text" name="close_notes" placeholder="<?= current_locale() === 'am' ? 'ለምሳሌ፡ 2 ጥጃዎች ጠጥተዋል' : 'e.g. 2 calves fed' ?>" style="padding:8px">
                             </div>
                         </div>
-                        <button class="btn" type="submit" onclick="return confirm('<?= current_locale() === 'am' ? 'የተጣራውን ወተት ወደ መጋዘን መላክ ይፈልጋሉ?' : 'Send net milk to Warehouse?' ?>');" style="background:#2e7d32;color:#fff;border-color:#2e7d32">
+                        <button class="btn" type="submit" style="background:#2e7d32;color:#fff;border-color:#2e7d32">
                             📦 <?= current_locale() === 'am' ? 'ጥጃ የጠጣውን ቀንሰህ ወደ መጋዘን ላክ' : 'Deduct & Send to Warehouse' ?>
                         </button>
                     </form>
