@@ -32,13 +32,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             purchase_order_approve((int) $_POST['approve_po']);
             flash(current_locale() === 'am' ? '✓ የግዢ ትዕዛዙ (PO) ጸድቋል።' : 'Purchase order approved.');
         } elseif (isset($_POST['receive_po'])) {
-            $poId = (int) $_POST['receive_po'];
-            $po = db()->query("SELECT stock_item_id FROM fin_purchase_orders WHERE id = " . $poId)->fetch();
-            if (!$po) {
-                throw new RuntimeException('Purchase order not found.');
-            }
-            purchase_order_receive($poId, resolve_warehouse_for_item((int) $po['stock_item_id']));
-            flash('Goods marked purchased and sent to Storekeeper for physical verification.');
+            // Finance never receives goods: physical receipt is the
+            // warehouse keeper's job (Warehouse > Purchasing / Receiving).
+            throw new RuntimeException(current_locale() === 'am'
+                ? 'ፋይናንስ ዕቃ መረከብ አይችልም፤ የመጋዘን ኃላፊው በ Warehouse ገጽ ይረከባል።'
+                : 'Finance cannot receive goods; the warehouse keeper receives them in Warehouse > Purchasing.');
         } elseif (isset($_POST['pay_po'])) {
             $bankAccId = !empty($_POST['bank_account_id']) ? (int)$_POST['bank_account_id'] : null;
             po_record_payment((int) $_POST['pay_po'], (float) $_POST['payment_amount'], $_POST['payment_method'], $_POST['payment_notes'] ?? null, $bankAccId);
@@ -252,12 +250,7 @@ $prevPriceStmt = db()->prepare("SELECT COALESCE(MAX(unit_price), 0) FROM fin_pur
                                 <button class="btn secondary" type="submit" style="padding:4px 10px;font-size:12px"<?php if ($priceOutlier || $hugeTotal): ?> onclick="return confirm('<?= current_locale() === 'am' ? 'ዋጋው ከተለመደው በጣም ከፍ ብሏል። በእርግጥ ማጽደቅ ይፈልጋሉ?' : 'This price looks far above normal. Approve anyway?' ?>')"<?php endif; ?>>✓ <?= current_locale() === 'am' ? 'ትዕዛዙን አጽድቅ' : 'Approve PO' ?></button>
                             </form>
                         <?php elseif ($o['status'] === 'approved'): ?>
-                            <form method="post"><?= csrf_field() ?>
-                                <input type="hidden" name="receive_po" value="<?= (int) $o['id'] ?>">
-                                <button class="btn" type="submit" style="padding:4px 10px;font-size:12px;background:#2e7d32;border-color:#2e7d32" onclick="return confirm('<?= current_locale() === 'am' ? 'ይህ የተገዛ ዕቃ ለመጋዘን ኃላፊው ለርክክብ እንዲላክ ይፈልጋሉ?' : 'Dispatch this purchased shipment to Warehouse for physical verification?' ?>')">
-                                    🚚 <?= current_locale() === 'am' ? 'ወደ መጋዘን ላክ' : 'Send to Warehouse' ?>
-                                </button>
-                            </form>
+                            <span class="text-muted" style="font-size:12px">⏳ <?= current_locale() === 'am' ? 'የመጋዘን ኃላፊ ርክክብ ይጠብቃል (Warehouse > Purchasing)' : 'Awaiting warehouse keeper receipt (Warehouse > Purchasing)' ?></span>
                         <?php elseif ($o['status'] === 'pending_approval'): ?>
                             <span class="text-muted" style="font-size:12px">⏳ <?= current_locale() === 'am' ? 'የስራ አስኪያጅ (GM) ማጽደቂያ ይጠብቃል' : 'Awaiting GM Approval' ?></span>
                         <?php elseif (in_array($o['status'], ['pending_receipt', 'sent_to_warehouse', 'sent'], true)): ?>

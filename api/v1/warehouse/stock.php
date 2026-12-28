@@ -16,12 +16,17 @@ $stmt = db()->query("
            i.unit AS unit_of_measure,
            i.product_class,
            COALESCE(r.minimum_threshold, 0) AS reorder_level,
-           COALESCE(SUM(b.quantity_on_hand), 0) AS stock_on_hand,
-           COALESCE(SUM(b.quantity_on_hand), 0) AS total_quantity
+           COALESCE(b.stock_on_hand, 0) AS stock_on_hand,
+           COALESCE(b.stock_on_hand, 0) AS total_quantity
     FROM wh_stock_items i
-    LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id
-    LEFT JOIN wh_minimum_stock_rules r ON r.stock_item_id = i.id
-    GROUP BY i.id, i.sku, i.name, i.unit, i.product_class, r.minimum_threshold
+    LEFT JOIN (
+        SELECT stock_item_id, SUM(quantity_on_hand) AS stock_on_hand
+        FROM wh_stock_batches GROUP BY stock_item_id
+    ) b ON b.stock_item_id = i.id
+    LEFT JOIN (
+        SELECT stock_item_id, MAX(minimum_threshold) AS minimum_threshold
+        FROM wh_minimum_stock_rules GROUP BY stock_item_id
+    ) r ON r.stock_item_id = i.id
     ORDER BY i.name
 ");
 $items = $stmt->fetchAll();

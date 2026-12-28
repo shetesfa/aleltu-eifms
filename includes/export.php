@@ -19,9 +19,9 @@ function export_csv(array $rows, string $filename): void
     fputs($out, "\xEF\xBB\xBF"); // UTF-8 BOM so Excel renders Amharic/accented text correctly, not mojibake
 
     if (!empty($rows)) {
-        fputcsv($out, array_keys($rows[0])); // header row from the first row's keys
+        fputcsv($out, array_map('csv_safe_cell', array_keys($rows[0])));
         foreach ($rows as $row) {
-            fputcsv($out, $row);
+            fputcsv($out, array_map('csv_safe_cell', array_values($row)));
         }
     }
 

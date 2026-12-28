@@ -18,14 +18,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 flash(current_locale() === 'am' ? '✓ ዕቃው ተረጋግጦ ወደ ዋናው መጋዘን ክምችት ገብቷል!' : 'Delivery verified and added to stock.');
             }
+        } elseif (isset($_POST['reject_receipt'])) {
+            store_reject_receipt((int)$_POST['receiving_id'], trim($_POST['reject_reason'] ?? ''), current_user()['id']);
+            flash(current_locale() === 'am' ? '✕ ርክክቡ ውድቅ ተደርጓል፤ ክምችት አልገባም።' : 'Receipt rejected; no stock was posted.');
         } elseif (isset($_POST['manual_owner_receive'])) {
-            $warehouseId = 1; // 1 Unified Main Central Warehouse
             $itemSelectionType = $_POST['item_selection_type'] ?? 'catalog';
             $itemId = ($itemSelectionType === 'catalog') ? (int) ($_POST['stock_item_id'] ?? 0) : 0;
             $customItemName = trim($_POST['custom_item_name'] ?? '');
             $qty = (float) $_POST['quantity'];
+            // Canonical source codes only; free text goes to source_reference.
             $sourceType = trim($_POST['source_type'] ?? '');
+            if (!in_array($sourceType, ['purchase', 'owner_direct', 'emergency', 'other'], true)) {
+                throw new InvalidArgumentException('Please choose a valid delivery source.');
+            }
+            $sourceDetail = trim($_POST['source_detail'] ?? '');
             $refNote = trim($_POST['reference_note'] ?? '');
+            if ($sourceDetail !== '') {
+                $refNote = $sourceDetail . ' — ' . $refNote;
+            }
+            $unitCost = (float)($_POST['unit_cost'] ?? 0);
+            if ($unitCost < 0) {
+                throw new InvalidArgumentException('Unit cost cannot be negative.');
+            }
 
             if ($qty <= 0) {
                 throw new InvalidArgumentException('የዕቃው መጠን ከ 0 በላይ መሆን አለበት (Quantity must be greater than zero).');
@@ -83,8 +97,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
-            stock_receive($warehouseId, $itemId, $qty, $sourceType, null, 'manual_owner');
-            $code = 'RCV-MAN-' . date('ymd') . '-' . rand(100, 999);
+            // Catalog items go to their resolved store; a brand-new custom
+            // (general) item resolves to warehouse 1.
+            $warehouseId = resolve_warehouse_for_item($itemId);
+            stock_receive($warehouseId, $itemId, $qty, $sourceType, null, 'manual_owner', $unitCost);
+            $code = 'RCV-MAN-' . date('ymd') . '-' . strtoupper(bin2hex(random_bytes(4)));
             $stmt = db()->prepare(
                 "INSERT INTO wh_store_receiving (dispatch_code, source_type, source_reference, warehouse_id, stock_item_id, sent_quantity, received_quantity, status, sent_by, received_by, received_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, 'stored', ?, ?, NOW())"
@@ -117,7 +134,7 @@ if ($tab === 'purchase') {
 } elseif ($tab === 'production') {
     $whereClause .= " AND r.source_type IN ('dairy', 'poultry', 'fish', 'feed_production')";
 } elseif ($tab === 'manual') {
-    $whereClause .= " AND r.source_type NOT IN ('purchase', 'purchase_order', 'dairy', 'poultry', 'fish', 'feed_production')";
+    $whereClause .= " AND r.source_type IN ('owner_direct', 'emergency', 'other')";
 }
 
 $pendingReceipts = db()->query(
@@ -248,6 +265,12 @@ $items = db()->query("SELECT id, name, sku, unit, partition_code FROM wh_stock_i
                                 </button>
                             </div>
                         </form>
+                        <form method="post" style="display:flex;gap:6px;margin-top:6px" onsubmit="return confirm('<?= current_locale() === 'am' ? 'ይህን ርክክብ ውድቅ ማድረግ ይፈልጋሉ? ክምችት አይገባም።' : 'Reject this shipment? No stock will be posted.' ?>')"><?= csrf_field() ?>
+                            <input type="hidden" name="reject_receipt" value="1">
+                            <input type="hidden" name="receiving_id" value="<?= (int)$p['id'] ?>">
+                            <input type="text" name="reject_reason" required placeholder="<?= current_locale() === 'am' ? 'የውድቅ ምክንያት' : 'Rejection reason' ?>" style="flex:1;padding:3px 6px;font-size:12px">
+                            <button class="btn danger" type="submit" style="padding:4px 12px;font-size:12px">✕ <?= current_locale() === 'am' ? 'ውድቅ አድርግ' : 'Reject' ?></button>
+                        </form>
                     </td>
                 </tr>
             <?php endforeach; ?>
@@ -325,17 +348,24 @@ $items = db()->query("SELECT id, name, sku, unit, partition_code FROM wh_stock_i
                 <input type="number" step="0.01" min="0.1" name="quantity" required placeholder="ለምሳሌ፡ 50">
             </div>
             <div class="form-group">
-                <label>የዕቃው ምንጭ በጽሑፍ (Delivery Source) *</label>
-                <input type="text" name="source_type" list="sourceSuggestions" required placeholder="ለምሳሌ፡ የባለቤት አቅርቦት፣ ድንገተኛ ዕርዳታ">
-                <datalist id="sourceSuggestions">
-                    <option value="የባለቤት ቀጥታ አቅርቦት (Owner Direct)">
-                    <option value="የአቅራቢ ድጋፍ (Supplier Donation)">
-                    <option value="ድንገተኛ ግዥ (Emergency Purchase)">
-                    <option value="የእርሻ ዝውውር (Farm Internal Transfer)">
-                </datalist>
+                <label>የዕቃው ምንጭ (Delivery Source) *</label>
+                <select name="source_type" required>
+                    <option value="owner_direct">የባለቤት ቀጥታ አቅርቦት (Owner Direct)</option>
+                    <option value="purchase">ግዥ (Purchase)</option>
+                    <option value="emergency">ድንገተኛ ግዥ/ዕርዳታ (Emergency)</option>
+                    <option value="other">ሌላ (Other)</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>የአንዱ ዋጋ (Unit Cost ETB)</label>
+                <input type="number" step="0.0001" min="0" name="unit_cost" value="0" placeholder="ለምሳሌ፡ 45.50">
             </div>
         </div>
 
+        <div class="form-group">
+            <label>የምንጭ ዝርዝር በጽሑፍ (Source Detail)</label>
+            <input type="text" name="source_detail" placeholder="ለምሳሌ፡ የአቅራቢ ስም / የባለቤት ስጦታ">
+        </div>
         <div class="form-group">
             <label>ምክንያት / ዝርዝር ማብራሪያ (Reference / Reason) *</label>
             <input type="text" name="reference_note" required placeholder="ለምሳሌ፡ ከባለቤት የተላከ ወርሃዊ የላም መኖ ባች #105">
@@ -379,7 +409,7 @@ $items = db()->query("SELECT id, name, sku, unit, partition_code FROM wh_stock_i
                     </td>
                     <td>
                         <span class="badge <?= $c['status'] === 'sent_to_department' ? 'milking' : 'active' ?>">
-                            <?= h($c['status'] === 'sent_to_department' ? '🚚 ለክፍል የተላከ' : '📦 በዋና መጋዘን') ?>
+                            <?= h($c['status'] === 'sent_to_department' ? '🚚 ለክፍል የተላከ' : ($c['status'] === 'rejected' ? '✕ ውድቅ የተደረገ' : '📦 በመጋዘን')) ?>
                         </span>
                     </td>
                     <td style="font-size:12px">

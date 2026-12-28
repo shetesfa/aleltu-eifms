@@ -119,7 +119,7 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
     <!-- Direct Dispatches from Warehouse Awaiting Manager Approval / Confirmation -->
     <?php
     $directPending = array_filter($requests, function($r) {
-        return $r['status'] === 'sent_to_department' && (float)$r['issued_quantity'] > 0;
+        return in_array($r['status'], ['sent_to_department', 'fulfilled', 'partially_issued'], true) && (float)$r['issued_quantity'] > 0 && empty($r['received_confirmed_at']);
     });
     ?>
     <?php if (!empty($directPending)): ?>

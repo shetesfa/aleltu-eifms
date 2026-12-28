@@ -58,39 +58,26 @@ foreach ($revenueRows as $r) {
     $totalRevenue += (float)$r['total_sales'];
 }
 
-// 2. COST OF GOODS SOLD (COGS: Stock issues valued at weighted-average unit cost from movements)
+// 2. COST OF GOODS SOLD: only dispatch (sale) issues, net of dispatch
+// return movements (cancel / failed / delivery shortfall). Department
+// consumption, feed, vet and adjustments are NOT COGS.
 $cogsStmt = db()->prepare(
     "SELECT i.name AS item_name, i.product_class,
-            COALESCE(SUM(ABS(m.quantity)), 0) AS total_issued_qty,
+            COALESCE(-SUM(m.quantity), 0) AS total_issued_qty,
             i.unit,
-            COALESCE(SUM(ABS(m.quantity) * COALESCE(m.unit_cost, 0)), 0) AS total_cost
+            COALESCE(-SUM(m.quantity * COALESCE(m.unit_cost, 0)), 0) AS total_cost
      FROM wh_stock_movements m
      JOIN wh_stock_items i ON i.id = m.stock_item_id
-     WHERE m.movement_type = 'issue'
+     WHERE m.reference_type = 'dist_dispatches'
+       AND ((m.movement_type = 'issue' AND m.quantity < 0)
+            OR (m.movement_type = 'return' AND m.quantity > 0))
        AND DATE(m.created_at) BETWEEN ? AND ?
      GROUP BY i.id
+     HAVING total_issued_qty > 0 OR total_cost > 0
      ORDER BY total_cost DESC"
 );
 $cogsStmt->execute([$dateFrom, $dateTo]);
 $cogsRows = $cogsStmt->fetchAll();
-
-// If no stock movements logged yet for the period, fallback to wh_stock_issues
-if (empty($cogsRows)) {
-    $fallbackCogsStmt = db()->prepare(
-        "SELECT i.name AS item_name, i.product_class,
-                COALESCE(SUM(iss.quantity), 0) AS total_issued_qty,
-                i.unit,
-                COALESCE(SUM(iss.quantity * COALESCE(b.unit_cost, 0)), 0) AS total_cost
-         FROM wh_stock_issues iss
-         JOIN wh_stock_items i ON i.id = iss.stock_item_id
-         LEFT JOIN wh_stock_batches b ON b.id = iss.stock_batch_id
-         WHERE DATE(iss.issued_at) BETWEEN ? AND ?
-         GROUP BY i.id
-         ORDER BY total_cost DESC"
-    );
-    $fallbackCogsStmt->execute([$dateFrom, $dateTo]);
-    $cogsRows = $fallbackCogsStmt->fetchAll();
-}
 
 $totalCogs = 0.0;
 foreach ($cogsRows as $c) {

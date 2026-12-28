@@ -43,6 +43,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!$crop) {
                     throw new RuntimeException('Harvest record not found.');
                 }
+                if ($sentQty > (float)$crop['yield_kg'] + 0.0001) {
+                    throw new RuntimeException(current_locale() === 'am'
+                        ? "የተላከው መጠን ({$sentQty} ኪ.ግ) ከተሰበሰበው ምርት ({$crop['yield_kg']} ኪ.ግ) መብለጥ አይችልም።"
+                        : "Sent quantity ({$sentQty}kg) cannot exceed the harvested yield ({$crop['yield_kg']}kg).");
+                }
                 $cropName = $crop['crop_name'];
                 $plotName = $crop['plot_name'];
 

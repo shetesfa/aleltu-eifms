@@ -60,8 +60,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $destination = "👤 ቀጥታ ገዢ፡ {$buyerName}";
             }
 
-            $warehouseId = 1; // 1 Main Central Warehouse
-            $avail = stock_current($warehouseId, $stockItemId);
+            $warehouseId = resolve_warehouse_for_item($stockItemId);
+            $avail = stock_available_for_issue($warehouseId, $stockItemId);
             if ($quantity > $avail) {
                 throw new RuntimeException(current_locale() === 'am' ? "ያለዎት ክምችት {$avail} ብቻ ስለሆነ {$quantity} መላክ አይቻልም" : "Insufficient stock in warehouse.");
             }
@@ -119,12 +119,11 @@ require_once __DIR__ . '/../../includes/header.php';
 $shops = db()->query("SELECT * FROM dist_shops ORDER BY shop_name")->fetchAll();
 $vehicles = db()->query("SELECT id, plate_number, vehicle_type FROM dist_vehicles WHERE status = 'available' ORDER BY plate_number")->fetchAll();
 
-$items = db()->query(
-    "SELECT i.id, i.name, i.sku, i.unit, COALESCE(SUM(b.quantity_on_hand), 0) AS current_stock
-     FROM wh_stock_items i
-     LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id AND b.warehouse_id = 1 AND b.quantity_on_hand > 0
-     GROUP BY i.id ORDER BY i.name"
-)->fetchAll();
+$items = db()->query("SELECT id, name, sku, unit FROM wh_stock_items ORDER BY name")->fetchAll();
+foreach ($items as &$it) {
+    $it['current_stock'] = stock_available_for_issue(resolve_warehouse_for_item((int)$it['id']), (int)$it['id']);
+}
+unset($it);
 
 // Dispatches list
 $dispatches = db()->query(
