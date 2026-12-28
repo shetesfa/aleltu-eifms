@@ -326,11 +326,12 @@ $greeting = $hour < 12
             </button>
         </form>
 
-        <?php $lb = leave_balance($empId); ?>
+        <?php $lb = leave_balance($empId); $lbNext = leave_balance($empId, (int)date('Y') + 1); ?>
         <p><strong><?= current_locale() === 'am' ? 'የፈቃድ ቀሪ' : 'Leave balance' ?> <?= $lb['year'] ?>:</strong>
            <?= rtrim(rtrim(number_format($lb['remaining'],1),'0'),'.') ?> / <?= rtrim(rtrim(number_format($lb['entitlement'],1),'0'),'.') ?>
            <?= current_locale() === 'am' ? 'ቀን ቀርቷል' : 'days remaining' ?>
            (<?= current_locale() === 'am' ? 'የተጠቀመ' : 'used' ?> <?= rtrim(rtrim(number_format($lb['used'],1),'0'),'.') ?>)</p>
+        <?php if ($lbNext['used'] > 0 || $lbNext['pending'] > 0): ?><p><strong><?= current_locale() === 'am' ? 'የፈቃድ ቀሪ' : 'Leave balance' ?> <?= $lbNext['year'] ?>:</strong> <?= rtrim(rtrim(number_format($lbNext['remaining'],1),'0'),'.') ?> / <?= rtrim(rtrim(number_format($lbNext['entitlement'],1),'0'),'.') ?> <?= current_locale() === 'am' ? 'ቀን ቀርቷል' : 'days remaining' ?> (<?= current_locale() === 'am' ? 'የተጠቀመ' : 'used' ?> <?= rtrim(rtrim(number_format($lbNext['used'],1),'0'),'.') ?>)</p><?php endif; ?>
         <h4 style="margin:16px 0 8px;font-size:14px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;">
             <?= current_locale() === 'am' ? 'የቅርብ ጊዜ የፈቃድ ጥያቄዎች ታሪክ' : 'My Leave Requests Log' ?>
         </h4>

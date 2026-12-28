@@ -119,6 +119,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $runCheck->execute([$runId]);
             $runCheck = $runCheck->fetch();
             if ($runCheck && $runCheck['status'] === 'draft') {
+                // Runs created before draft slips existed have no lines;
+                // regenerate missing slips so employees/net show.
+                payroll_generate_draft_slips($runId);
                 $psStmt = db()->prepare("SELECT * FROM fin_payslips WHERE payroll_run_id = ?");
                 $psStmt->execute([$runId]);
                 $payslips = $psStmt->fetchAll();
@@ -474,7 +477,8 @@ if ($selectedRunId > 0) {
                                     </button>
                                 </form>
                             <?php else: ?>
-                                <span class="badge dry" style="padding:6px 12px">⏳ <?= current_locale() === 'am' ? 'የሰራተኞች መገኘት (Attendance) ገና አልተጠናቀቀም' : 'Attendance pending' ?></span>
+                                <?php $attMissing = 0; foreach (payroll_eligible_employees($run['period_start'], $run['period_end']) as $ae) { $attMissing += max(0, payroll_employed_overlap_days($ae, $run['period_start'], $run['period_end'], $ae['last_att'] ?? null) - (int)$ae['att_count']); } ?>
+                                <span class="badge dry" style="padding:6px 12px">⏳ <?= current_locale() === 'am' ? 'የሰራተኞች መገኘት (Attendance) ገና አልተጠናቀቀም' : 'Attendance pending' ?><?= $attMissing > 0 ? ' — ' . $attMissing . (current_locale() === 'am' ? ' ቀን መዝገብ ይጎድላል' : ' attendance day(s) missing') : ($run['period_end'] > date('Y-m-d') ? (current_locale() === 'am' ? ' — ወቅቱ ገና አልተጠናቀቀም' : ' — period not ended yet') : '') ?></span>
                             <?php endif; ?>
                         <?php else: ?>
                             <a href="?export=csv&run_id=<?= (int)$run['id'] ?>" class="btn secondary" style="padding:6px 14px;font-size:12.5px">
