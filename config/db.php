@@ -21,6 +21,7 @@ foreach ($localCandidates as $localConfig) {
     if (!is_file($localConfig)) continue;
     $db_host = $db_name = $db_user = $db_pass = null;
     $returned = require $localConfig;
+    if (!is_array($local)) $local = []; // local.php may overwrite $local
     if (is_array($returned)) $local = array_merge($local, $returned);
     foreach (['DB_HOST' => $db_host, 'DB_NAME' => $db_name, 'DB_USER' => $db_user, 'DB_PASS' => $db_pass] as $k => $v) {
         if ($v !== null && $v !== '' && empty($local[$k])) $local[$k] = $v;
@@ -42,8 +43,12 @@ foreach ([
     // Constants defined by local.php itself.
     if (empty($local[$key]) && defined($key)) $local[$key] = constant($key);
 }
+// Publish to $GLOBALS: db.php may be required inside a function, where
+// top-level $local is function-scoped and `global $local` would be null
+// (array_key_exists(): Argument #2 must be of type array, null given).
+$GLOBALS['local'] = $local;
 function config_value(string $key, ?string $default = null): ?string {
-    global $local;
+    $local = is_array($GLOBALS['local'] ?? null) ? $GLOBALS['local'] : [];
     foreach (['ALELTU_' . $key, $key] as $envKey) {
         $value = getenv($envKey);
         if ($value === false || $value === '') $value = $_ENV[$envKey] ?? $_SERVER[$envKey] ?? false;
