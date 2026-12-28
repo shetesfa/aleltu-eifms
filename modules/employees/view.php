@@ -184,10 +184,11 @@ if ($emp['user_id']) {
 
 $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fetchAll();
 
+$roleFilter = $actorRole === 'super_admin' ? '1=1' : "r.name != 'super_admin'";
 $availableUsersStmt = db()->prepare(
     "SELECT u.id, u.name, u.email FROM users u
      JOIN roles r ON r.id = u.role_id
-     WHERE r.name != 'super_admin'
+     WHERE {$roleFilter}
        AND NOT EXISTS (SELECT 1 FROM employees e2 WHERE e2.user_id = u.id AND e2.id != ?)
      ORDER BY u.name"
 );
@@ -234,7 +235,7 @@ $statusLogs = $statusLogs->fetchAll();
         <h3>⚖️ Employment Status Management</h3>
         <p class="text-muted" style="font-size:13px">Change staff active status with mandatory documentation. Historical records will remain intact.</p>
         
-        <form method="post" onsubmit="return confirm('Confirm employment status change?');"><?= csrf_field() ?>
+        <form method="post"><?= csrf_field() ?>
             <input type="hidden" name="change_status" value="1">
             <div class="form-group">
                 <label>New Employment Status *</label>
@@ -409,11 +410,12 @@ $statusLogs = $statusLogs->fetchAll();
     <!-- Leave Requests -->
     <div class="card">
         <h3>Leave Requests</h3>
-        <?php $lb = leave_balance($id); ?>
+        <?php $lb = leave_balance($id); $lbNext = leave_balance($id, (int)date('Y') + 1); ?>
         <p><strong><?= current_locale() === 'am' ? 'የፈቃድ ቀሪ' : 'Leave balance' ?> <?= $lb['year'] ?>:</strong>
            <?= rtrim(rtrim(number_format($lb['remaining'],1),'0'),'.') ?> / <?= rtrim(rtrim(number_format($lb['entitlement'],1),'0'),'.') ?>
            <?= current_locale() === 'am' ? 'ቀን ቀርቷል' : 'days remaining' ?>
            (<?= current_locale() === 'am' ? 'የተጠቀመ' : 'used' ?> <?= rtrim(rtrim(number_format($lb['used'],1),'0'),'.') ?>)</p>
+        <?php if ($lbNext['used'] > 0 || $lbNext['pending'] > 0): ?><p><strong><?= current_locale() === 'am' ? 'የፈቃድ ቀሪ' : 'Leave balance' ?> <?= $lbNext['year'] ?>:</strong> <?= rtrim(rtrim(number_format($lbNext['remaining'],1),'0'),'.') ?> / <?= rtrim(rtrim(number_format($lbNext['entitlement'],1),'0'),'.') ?> <?= current_locale() === 'am' ? 'ቀን ቀርቷል' : 'days remaining' ?> (<?= current_locale() === 'am' ? 'የተጠቀመ' : 'used' ?> <?= rtrim(rtrim(number_format($lbNext['used'],1),'0'),'.') ?>)</p><?php endif; ?>
         <table>
             <tr><th>Dates</th><th>Reason</th><th>Status</th></tr>
             <?php foreach ($leaves as $l): ?>

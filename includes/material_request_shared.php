@@ -7,7 +7,7 @@
  *   3. Direct receipt confirmation [✓ Confirm Received] to complete the loop.
  */
 
-function render_dept_material_request_page(string $roleName, string $deptCode, string $pageTitleKey, string $pageTitleFallback): void
+function render_dept_material_request_page_inner(string $roleName, string $deptCode, string $pageTitleKey, string $pageTitleFallback): void
 {
     require_once __DIR__ . '/functions.php';
     require_once __DIR__ . '/auth.php';
@@ -162,7 +162,7 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
         "SELECT r.*, i.name AS catalog_name, i.unit, u.name AS requester_name,
                 pr.status AS po_req_status, po.status AS po_status, po.supplier_name
          FROM dept_material_requests r
-         JOIN wh_stock_items i ON i.id = r.stock_item_id
+         LEFT JOIN wh_stock_items i ON i.id = r.stock_item_id
          JOIN users u ON u.id = r.requested_by
          LEFT JOIN fin_purchase_requests pr ON pr.id = r.purchase_request_id
          LEFT JOIN fin_purchase_orders po ON po.purchase_request_id = pr.id
@@ -400,4 +400,17 @@ function render_dept_material_request_page(string $roleName, string $deptCode, s
 
     <?php
     require_once __DIR__ . '/footer.php';
+}
+
+function render_dept_material_request_page(string $roleName, string $deptCode, string $pageTitleKey, string $pageTitleFallback): void
+{
+    try {
+        render_dept_material_request_page_inner($roleName, $deptCode, $pageTitleKey, $pageTitleFallback);
+    } catch (Throwable $e) {
+        error_log('material_request page failed: ' . $e->getMessage());
+        if (!headers_sent()) { http_response_code(200); }
+        echo '<div class="card" style="border-left:5px solid #d32f2f;margin:24px"><strong>⚠️ '
+            . h(current_locale() === 'am' ? 'ገጹን መጫን አልተቻለም። እባክዎ እንደገና ይሞክሩ ወይም አስተዳዳሪውን ያሳውቁ።' : 'Could not load this page. Please retry or tell the administrator.')
+            . '</strong><div class="text-muted" style="font-size:12px;margin-top:4px">' . h($e->getMessage()) . '</div></div>';
+    }
 }
