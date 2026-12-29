@@ -412,7 +412,8 @@ foreach ($allDebts as $d) {
                                                 <input type="number" step="0.01" min="0" name="interest_amount" value="0" style="width:100%;padding:4px;margin-bottom:6px">
                                                 <div style="font-size:12px;font-weight:700;margin-bottom:4px">የክፍያ ቀን፦</div>
                                                 <input type="date" name="paid_date" value="<?= date('Y-m-d') ?>" style="width:100%;padding:4px;font-size:12px;margin-bottom:8px">
-                                                <button type="submit" name="mark_paid" class="btn primary" style="width:100%;padding:6px;font-size:12px;font-weight:700" onclick="return confirm('እርግጠኛ ነዎት? ይህ ዕዳ እንደተከፈለ ተመዝግቦ ወደ ታሪክ ማህደር ይዛወራል።');">
+                                                <label style="display:block;font-size:12px;margin-bottom:8px"><input type="checkbox" required> እርግጠኛ ነኝ፣ ክፍያው ተፈጽሟል</label>
+                                                <button type="submit" name="mark_paid" class="btn primary" style="width:100%;padding:6px;font-size:12px;font-weight:700">
                                                     ክፍያውን አጽድቅ (Confirm Paid)
                                                 </button>
                                             </form>
