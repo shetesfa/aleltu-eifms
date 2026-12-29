@@ -15,6 +15,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $accNum   = trim($_POST['account_number'] ?? '');
             $openBal  = (float)($_POST['opening_balance'] ?? 0);
 
+            if (!in_array($accType, ['bank','cash','mobile'], true)) throw new InvalidArgumentException('Invalid account type.');
+            if ($openBal < 0) throw new InvalidArgumentException('Opening balance cannot be negative.');
+            $openBal = round($openBal, 2);
             if (empty($bankName) || empty($accNum)) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የባንኩ ስም እና የሂሳብ ቁጥር ማስገባት ግዴታ ነው።' : 'Bank name and account number are required.');
             }
@@ -117,7 +120,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $old = db()->prepare("SELECT opening_balance, bank_name FROM fin_bank_accounts WHERE id = ?");
             $old->execute([$bankId]); $row = $old->fetch();
             if (!$row) throw new RuntimeException('Bank account not found.');
-            db()->prepare("UPDATE fin_bank_accounts SET opening_balance = ? WHERE id = ?")->execute([$openBal, $bankId]);
+            $net = (float)db()->query("SELECT COALESCE(SUM(CASE WHEN direction='inflow' THEN amount ELSE -amount END),0) FROM fin_transactions WHERE bank_account_id = " . (int)$bankId . " AND category != 'opening_balance'")->fetchColumn();
+            db()->prepare("UPDATE fin_bank_accounts SET opening_balance = ?, current_balance = ? WHERE id = ?")->execute([$openBal, round($openBal + $net, 2), $bankId]);
             log_activity('finance', 'update', 'fin_bank_accounts', $bankId,
                 "Opening balance {$row['bank_name']}: {$row['opening_balance']} -> {$openBal} ETB");
             flash('✓ መነሻ ቀሪ ሂሳብ ተመዝግቧል (Opening balance saved).');

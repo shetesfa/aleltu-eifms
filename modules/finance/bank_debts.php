@@ -15,17 +15,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $dueDate     = trim($_POST['due_date'] ?? '');
             $interest    = (float)($_POST['interest_rate'] ?? 0);
             $notes       = trim($_POST['notes'] ?? '');
+            $amount = round($amount, 2);
+            $proceedsAccId = !empty($_POST['proceeds_account_id']) ? (int)$_POST['proceeds_account_id'] : null;
+            $disbDate = trim($_POST['disbursement_date'] ?? date('Y-m-d'));
+            $proceedsRecorded = !empty($_POST['proceeds_received']) ? 1 : 0;
+            if ($proceedsRecorded && !$proceedsAccId) throw new InvalidArgumentException('Select the account that received the loan money.');
+            if ($interest < 0 || $interest > 100) throw new InvalidArgumentException('Interest rate must be 0-100%.');
 
             if (empty($bankName) || empty($debtNumber) || empty($dueDate) || $amount <= 0) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'እባክዎ የባንኩን ስም፣ የዕዳ ቁጥር፣ መጠን እና የመክፈያ ቀን በትክክል ያስገቡ።' : 'Please fill all required debt fields.');
             }
 
+            db()->beginTransaction();
             $stmt = db()->prepare("
-                INSERT INTO fin_bank_debts (bank_name, debt_number, principal_amount, remaining_amount, interest_rate, due_date, status, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, NOW())
+                INSERT INTO fin_bank_debts (bank_name, debt_number, principal_amount, remaining_amount, interest_rate, due_date, status, notes, proceeds_account_id, disbursement_date, proceeds_recorded, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NOW())
             ");
-            $stmt->execute([$bankName, $debtNumber, $amount, $amount, $interest, $dueDate, $notes ?: null]);
+            $stmt->execute([$bankName, $debtNumber, $amount, $amount, $interest, $dueDate, $notes ?: null, $proceedsAccId, $disbDate, $proceedsRecorded]);
             $debtId = (int)db()->lastInsertId();
+            if ($proceedsRecorded) {
+                $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
+                $bStmt->execute([$proceedsAccId]);
+                $bType = $bStmt->fetchColumn();
+                if (!$bType) throw new RuntimeException('Proceeds account not found.');
+                $method = ($bType === 'cash') ? 'cash' : (($bType === 'mobile') ? 'telebirr' : 'bank');
+                // Borrowed money: cash IN once, liability created. Category is
+                // excluded from income/P&L (not revenue).
+                finance_record_transaction('inflow', $amount, 'general_overhead', 'bank_loan_proceeds', $disbDate,
+                    "Bank loan proceeds {$bankName} ({$debtNumber})", 'fin_bank_debts', $debtId, null, $method, $proceedsAccId);
+            }
+            db()->commit();
 
             log_activity('finance', 'create', 'fin_bank_debts', $debtId, "Registered bank loan #{$debtId} ({$bankName} - {$debtNumber}) for {$amount} ETB, Due: {$dueDate}");
             flash(current_locale() === 'am' ? '✓ የባንክ ዕዳው በተሳካ ሁኔታ ተመዝግቧል!' : 'Bank debt recorded successfully.');
@@ -34,6 +53,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $bankAccId  = !empty($_POST['bank_account_id']) ? (int)$_POST['bank_account_id'] : null;
             $payNotes   = trim($_POST['payment_notes'] ?? '');
             $payDate    = trim($_POST['paid_date'] ?? date('Y-m-d'));
+            $interestPaid = round((float)($_POST['interest_amount'] ?? 0), 2);
+            $principalPaidInput = isset($_POST['principal_amount']) && $_POST['principal_amount'] !== '' ? round((float)$_POST['principal_amount'], 2) : null;
 
             db()->beginTransaction();
 
@@ -45,8 +66,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException(current_locale() === 'am' ? 'ይህ የባንክ ዕዳ አልተገኘም ወይም ቀድሞ ተከፍሏል።' : 'Bank debt not found or already paid.');
             }
 
-            $settleAmount = (float)$debt['remaining_amount'];
-            if ($settleAmount <= 0) { throw new RuntimeException('Bank debt remaining amount is zero.'); }
+            $remaining = round((float)$debt['remaining_amount'], 2);
+            if ($remaining <= 0) { throw new RuntimeException('Bank debt remaining amount is zero.'); }
+            $principalPaid = $principalPaidInput ?? $remaining;
+            if ($principalPaid < 0 || $interestPaid < 0 || ($principalPaid + $interestPaid) <= 0) throw new InvalidArgumentException('Enter principal and/or interest greater than zero.');
+            if ($principalPaid > $remaining + 0.005) throw new InvalidArgumentException("Principal {$principalPaid} exceeds remaining {$remaining} ETB.");
+            $principalPaid = min($principalPaid, $remaining);
+            $settleAmount = round($principalPaid + $interestPaid, 2);
+            $newRemaining = round($remaining - $principalPaid, 2);
             $payMethod = 'bank';
             if ($bankAccId) {
                 $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
@@ -56,41 +83,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             // Mark debt as fully paid, set paid_at and paid_by (Never deleted, archived to history)
+            $newStatus = $newRemaining <= 0.005 ? 'paid' : 'active';
             $update = db()->prepare("
-                UPDATE fin_bank_debts 
-                SET status = 'paid', remaining_amount = 0.00, bank_account_id = ?, paid_at = NOW(), paid_by = ?
-                WHERE id = ? AND status = 'active'
+                UPDATE fin_bank_debts
+                SET status = ?, remaining_amount = ?, bank_account_id = ?, paid_at = IF(?='paid', NOW(), paid_at), paid_by = ?
+                WHERE id = ? AND status = 'active' AND remaining_amount = ?
             ");
-            $update->execute([$bankAccId, $currentUser['id'], $debtId]);
+            $update->execute([$newStatus, $newRemaining, $bankAccId, $newStatus, $currentUser['id'], $debtId, $remaining]);
             if ($update->rowCount() !== 1) {
                 throw new RuntimeException(current_locale() === 'am' ? 'ይህ የባንክ ዕዳ ቀድሞ ተከፍሏል።' : 'Bank debt was already settled.');
             }
 
             // Record into bank debt payments log
             $pLog = db()->prepare("
-                INSERT INTO fin_bank_debt_payments (debt_id, amount, payment_date, bank_account_id, reference_no, notes, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
+                INSERT INTO fin_bank_debt_payments (debt_id, amount, principal_amount, interest_amount, payment_date, bank_account_id, reference_no, notes, created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
             ");
-            $pLog->execute([$debtId, $settleAmount, $payDate, $bankAccId, $debt['debt_number'], $payNotes ?: 'ሙሉ ክፍያ ተፈጽሟል', $currentUser['id']]);
+            $pLog->execute([$debtId, $settleAmount, $principalPaid, $interestPaid, $payDate, $bankAccId, $debt['debt_number'], $payNotes ?: 'Bank loan repayment', $currentUser['id']]);
 
-            // Record financial outflow transaction
-            finance_record_transaction(
-                'outflow',
-                $settleAmount,
-                'general_overhead',
-                'የባንክ ዕዳ / ብድር ክፍያ (Bank Loan Settlement)',
-                $payDate,
-                "የባንክ ዕዳ ክፍያ ለ{$debt['bank_name']} (የዕዳ ቁጥር፦ {$debt['debt_number']})",
-                'fin_bank_debts',
-                $debtId,
-                null,
-                $payMethod,
-                $bankAccId
-            );
+            // Outflow exactly once, split: principal = liability repayment
+            // (not expense), interest = expense. Total = principal+interest.
+            if ($principalPaid > 0) finance_record_transaction('outflow', $principalPaid, 'general_overhead', 'bank_loan_principal', $payDate,
+                "Bank loan principal {$debt['bank_name']} ({$debt['debt_number']})", 'fin_bank_debts', $debtId, null, $payMethod, $bankAccId);
+            if ($interestPaid > 0) finance_record_transaction('outflow', $interestPaid, 'general_overhead', 'bank_loan_interest', $payDate,
+                "Bank loan interest {$debt['bank_name']} ({$debt['debt_number']})", 'fin_bank_debts', $debtId, null, $payMethod, $bankAccId);
 
             db()->commit();
 
-            log_activity('finance', 'pay', 'fin_bank_debts', $debtId, "Settled bank loan #{$debtId} ({$debt['bank_name']}) for {$debt['principal_amount']} ETB");
+            log_activity('finance', 'pay', 'fin_bank_debts', $debtId, "Bank loan repayment #{$debtId} principal {$principalPaid} interest {$interestPaid} remaining {$newRemaining} ETB");
             flash(current_locale() === 'am' ? '✓ የባንክ ዕዳው ተከፍሎ ወደ ታሪክ ማህደር (Archive History) ተዛውሯል!' : 'Debt marked as paid and moved to History.');
         }
 
@@ -110,7 +130,7 @@ $bankAccounts = db()->query("SELECT id, bank_name, account_type, account_number 
 $activeTab = $_GET['tab'] ?? 'active';
 
 $debtsStmt = db()->query("
-    SELECT d.*, 
+    SELECT d.*, (SELECT COALESCE(SUM(amount),0) FROM fin_bank_debt_payments p WHERE p.debt_id=d.id) AS paid_total, (SELECT COALESCE(SUM(interest_amount),0) FROM fin_bank_debt_payments p WHERE p.debt_id=d.id) AS interest_paid, 
            b.bank_name AS payment_bank_name,
            u.name AS paid_by_name
     FROM fin_bank_debts d
@@ -135,7 +155,7 @@ $totalOverdueAmount = 0;
 foreach ($allDebts as $d) {
     if ($d['status'] === 'paid') {
         $paidDebts[] = $d;
-        $totalPaidAmount += (float)$d['principal_amount'];
+        $totalPaidAmount += (float)($d['paid_total'] ?? 0);
     } else {
         $activeDebts[] = $d;
         $totalActiveAmount += (float)$d['remaining_amount'];
@@ -265,6 +285,15 @@ foreach ($allDebts as $d) {
                 <textarea name="notes" rows="2" placeholder="የብድሩ ምክንያት ወይም ማስታወሻ..." style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)"></textarea>
             </div>
 
+            <div class="form-group" style="margin-bottom:12px">
+                <label style="font-size:12.5px;font-weight:700">💵 ገንዘቡ የገባበት ሂሳብ (Proceeds account)</label>
+                <select name="proceeds_account_id" style="width:100%;padding:8px;font-size:13px">
+                    <option value="">— ምረጥ —</option>
+                    <?php foreach (($bankAccounts ?? []) as $ba): ?><option value="<?= (int)$ba['id'] ?>"><?= h($ba['bank_name']) ?></option><?php endforeach; ?>
+                </select>
+                <label style="font-size:12.5px"><input type="checkbox" name="proceeds_received" value="1" checked> ገንዘቡ አሁን ገብቷል (add inflow once; uncheck for old debt already spent)</label>
+                <input type="date" name="disbursement_date" value="<?= date('Y-m-d') ?>" style="width:100%;padding:8px;font-size:13px;margin-top:6px">
+            </div>
             <button type="submit" name="record_debt" class="btn primary" style="width:100%;padding:10px;font-size:14px;font-weight:700;background:#b71c1c;border-color:#b71c1c">
                 💾 ዕዳውን መዝግብ (Save Debt)
             </button>
@@ -323,7 +352,7 @@ foreach ($allDebts as $d) {
                                 <?php endif; ?>
                             </td>
                             <td style="padding:10px 8px;white-space:nowrap">
-                                <strong style="color:#b71c1c;font-size:15px"><?= number_format($d['principal_amount'], 2) ?> ETB</strong>
+                                <strong style="color:#b71c1c;font-size:15px"><?= number_format($d['remaining_amount'], 2) ?> ETB remaining</strong><div style="font-size:11px">Principal <?= number_format($d['principal_amount'],2) ?> · Paid <?= number_format($d['paid_total'] ?? 0,2) ?> · Interest paid <?= number_format($d['interest_paid'] ?? 0,2) ?></div>
                                 <?php if ((float)$d['interest_rate'] > 0): ?>
                                     <div style="font-size:11px;color:var(--text-muted)">ወለድ፦ <?= number_format($d['interest_rate'], 1) ?>%</div>
                                 <?php endif; ?>
@@ -377,6 +406,10 @@ foreach ($allDebts as $d) {
                                                         <option value="<?= (int)$ba['id'] ?>"><?= h($ba['bank_name']) ?></option>
                                                     <?php endforeach; ?>
                                                 </select>
+                                                <div style="font-size:12px;font-weight:700">Principal ETB (remaining <?= number_format($d['remaining_amount'],2) ?>)</div>
+                                                <input type="number" step="0.01" min="0" max="<?= h($d['remaining_amount']) ?>" name="principal_amount" value="<?= h($d['remaining_amount']) ?>" style="width:100%;padding:4px;margin-bottom:6px">
+                                                <div style="font-size:12px;font-weight:700">Interest ETB</div>
+                                                <input type="number" step="0.01" min="0" name="interest_amount" value="0" style="width:100%;padding:4px;margin-bottom:6px">
                                                 <div style="font-size:12px;font-weight:700;margin-bottom:4px">የክፍያ ቀን፦</div>
                                                 <input type="date" name="paid_date" value="<?= date('Y-m-d') ?>" style="width:100%;padding:4px;font-size:12px;margin-bottom:8px">
                                                 <button type="submit" name="mark_paid" class="btn primary" style="width:100%;padding:6px;font-size:12px;font-weight:700" onclick="return confirm('እርግጠኛ ነዎት? ይህ ዕዳ እንደተከፈለ ተመዝግቦ ወደ ታሪክ ማህደር ይዛወራል።');">

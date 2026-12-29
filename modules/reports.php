@@ -62,8 +62,7 @@ for ($i = 5; $i >= 0; $i--) {
     
     $stmt = db()->prepare("SELECT direction, COALESCE(SUM(amount), 0) AS total 
                            FROM fin_transactions 
-                           WHERE transaction_date BETWEEN ? AND ? 
-                           GROUP BY direction");
+                           WHERE category NOT IN ('opening_balance','internal_transfer') AND transaction_date BETWEEN ? AND ? GROUP BY direction");
     $stmt->execute([$monthRange['from'], $monthRange['to']]);
     $totals = $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
     
