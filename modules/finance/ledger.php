@@ -29,20 +29,16 @@ if ($bankAccount) {
     $openingBalance = (float)db()->query("SELECT COALESCE(SUM(opening_balance), 0) FROM fin_bank_accounts")->fetchColumn();
 }
 
-$transactions = finance_transactions_list($unitFilter ?: null, $methodFilter ?: null, 300, $accountId ?: null);
+$transactions = finance_transactions_list($unitFilter ?: null, $accountId ? null : ($methodFilter ?: null), 300, $accountId ?: null);
 
-$totalIn = 0; $totalOut = 0;
-foreach ($transactions as $t) {
-    // Skip opening balance transaction to prevent double counting with $openingBalance
-    if (($t['category'] ?? '') === 'opening_balance' && $openingBalance > 0) {
-        continue;
-    }
-    if ($t['direction'] === 'inflow') {
-        $totalIn += (float) $t['amount'];
-    } else {
-        $totalOut += (float) $t['amount'];
-    }
-}
+// Totals over ALL matching rows (not just newest 300 shown)
+$aggWhere = ["category != 'opening_balance'"]; $aggParams = [];
+if ($unitFilter) { $aggWhere[] = 'unit_tag = ?'; $aggParams[] = $unitFilter; }
+if ($accountId) { $aggWhere[] = 'bank_account_id = ?'; $aggParams[] = $accountId; }
+elseif ($methodFilter) { $aggWhere[] = 'payment_method = ?'; $aggParams[] = $methodFilter; }
+$aggStmt = db()->prepare("SELECT direction, COALESCE(SUM(amount),0) t FROM fin_transactions WHERE " . implode(' AND ', $aggWhere) . " GROUP BY direction");
+$aggStmt->execute($aggParams); $agg = $aggStmt->fetchAll(PDO::FETCH_KEY_PAIR);
+$totalIn = (float)($agg['inflow'] ?? 0); $totalOut = (float)($agg['outflow'] ?? 0);
 $currentBalance = $openingBalance + $totalIn - $totalOut;
 
 $isBankView = !empty($bankAccount);

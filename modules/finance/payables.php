@@ -37,6 +37,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException(current_locale() === 'am' ? 'የግዢ ትዕዛዙ አልተገኘም።' : 'Purchase order not found.');
             }
 
+            if ($p['status'] !== 'received') { throw new RuntimeException('PO must be approved and goods received before payment.'); }
             $remaining = max(0, (float)$p['total_amount'] - (float)$p['amount_paid']);
             if ($amount > $remaining + 0.01) {
                 throw new RuntimeException(current_locale() === 'am' ? "የክፍያው መጠን ከቀረው ዕዳ ({$remaining} ብር) በላይ መሆን አይችልም።" : "Payment exceeds remaining balance.");
@@ -99,7 +100,7 @@ $pos = db()->query(
      JOIN wh_stock_items i ON i.id = po.stock_item_id
      JOIN users u ON u.id = po.created_by
      LEFT JOIN roles r ON r.id = u.role_id
-     WHERE po.payment_status != 'paid' AND po.status NOT IN ('draft','cancelled')
+     WHERE po.payment_status != 'paid' AND po.status = 'received'
      ORDER BY (po.total_amount - po.amount_paid) DESC, po.created_at DESC"
 )->fetchAll();
 ?>

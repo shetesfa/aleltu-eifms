@@ -123,7 +123,7 @@ $expenseValues = array_map(fn ($r) => round((float) $r['total']), $expenseRows);
 <?php
 // ---- HR summary (hr_officer / GM / super_admin) ----
 $hrCounts = db()->query("SELECT SUM(status IN ('active','on_leave')) AS active_cnt, SUM(status='terminated') AS terminated_cnt, SUM(department_id IS NULL AND status IN ('active','on_leave')) AS no_dept_cnt FROM employees")->fetch();
-$hrDraft = db()->query("SELECT COUNT(*) AS runs, COALESCE(SUM(p.net_pay),0) AS net FROM fin_payroll_runs r LEFT JOIN fin_payslips p ON p.payroll_run_id=r.id WHERE r.status='draft'")->fetch();
+$hrDraft = db()->query("SELECT COUNT(DISTINCT r.id) AS runs, COALESCE(SUM(p.net_pay),0) AS net FROM fin_payroll_runs r LEFT JOIN fin_payslips p ON p.payroll_run_id=r.id WHERE r.status='draft'")->fetch();
 try { $hrLoans = (float) db()->query("SELECT COALESCE(SUM(remaining_amount),0) FROM fin_staff_loans WHERE status='active'")->fetchColumn(); }
 catch (Throwable) { $hrLoans = 0.0; }
 $hrPendingLeave = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status='pending'")->fetchColumn();

@@ -90,7 +90,7 @@ if ($selectedShopId > 0) {
 }
 
 // Build query for dispatches
-$where = ["d.sale_channel != 'internal_use'"];
+$where = ["COALESCE(d.sale_channel,'') != 'internal_use'", "d.status NOT IN ('cancelled','failed')"];
 $params = [];
 
 if ($selectedShopId > 0) {
