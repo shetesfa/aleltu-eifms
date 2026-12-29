@@ -4,7 +4,7 @@ require_once __DIR__ . '/../../includes/auth.php';
 require_role(['super_admin', 'general_manager', 'finance_officer']);
 require_once __DIR__ . '/../../includes/header.php';
 
-$data = finance_receivables_summary();
+try { $data = finance_receivables_summary(); } catch (Throwable $e) { $data = ['total_receivable'=>0,'customer_receivable'=>0,'staff_loan_receivable'=>0,'by_driver'=>[]]; }
 $revenue = finance_revenue_vs_collected();
 
 // By Customer / Destination Summary (ዱቤ የደንበኛ እንጂ የአሽከርካሪ አይደለም)
@@ -56,7 +56,7 @@ $dispatches = db()->query(
     </div>
     <div class="kpi" style="border-left:4px solid #c62828">
         <div class="label" style="color:#c62828">⏳ <?= current_locale()==='am'?'ያልተሰበሰበ ቀሪ ዱቤ':'Total Outstanding' ?></div>
-        <div class="value" style="color:#c62828;font-size:22px"><strong><?= number_format($data['total_receivable'], 2) ?> ETB</div><div style="font-size:12px">Customers <?= number_format($data['customer_receivable'] ?? 0,2) ?> + Staff loans <?= number_format($data['staff_loan_receivable'] ?? 0,2)</strong></div>
+        <div class="value" style="color:#c62828;font-size:22px"><strong><?= number_format($data['total_receivable'], 2) ?> ETB</div><div style="font-size:12px">Customers <?= number_format($data['customer_receivable'] ?? 0,2) ?> + Staff loans <?= number_format($data['staff_loan_receivable'] ?? 0,2) ?></strong></div>
     </div>
 </div>
 
