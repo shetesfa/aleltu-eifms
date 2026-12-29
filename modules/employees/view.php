@@ -48,6 +48,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException('Base salary must be a number of 0 or more.');
             }
             $deptId = ($_POST['department_id'] ?? '') !== '' ? (int) $_POST['department_id'] : null;
+            if ($deptId === null) {
+                throw new InvalidArgumentException(current_locale() === 'am' ? 'የሰራተኛው መምሪያ (ዲፓርትመንት) የግዴታ ነው።' : 'Employee department is required.');
+            }
             if ($deptId !== null) {
                 $deptChk = db()->prepare("SELECT COUNT(*) FROM departments WHERE id = ?");
                 $deptChk->execute([$deptId]);
@@ -314,9 +317,9 @@ $statusLogs = $statusLogs->fetchAll();
                 <input type="number" step="0.01" min="0" name="base_salary" value="<?= h($emp['base_salary'] ?? '') ?>">
             </div>
             <div class="form-group">
-                <label><?= current_locale() === 'am' ? 'መምሪያ / የስራ ክፍል' : 'Department' ?></label>
-                <select name="department_id">
-                    <option value="">— <?= current_locale() === 'am' ? 'ያልተመደበ' : 'None' ?> —</option>
+                <label><?= current_locale() === 'am' ? 'መምሪያ / የስራ ክፍል *' : 'Department *' ?></label>
+                <select name="department_id" required>
+                    <option value="">— <?= current_locale() === 'am' ? 'ምረጥ' : 'Select department' ?> —</option>
                     <?php foreach ($departments as $d): ?>
                         <option value="<?= (int) $d['id'] ?>" <?= (int) ($emp['department_id'] ?? 0) === (int) $d['id'] ? 'selected' : '' ?>><?= h($d['name']) ?></option>
                     <?php endforeach; ?>

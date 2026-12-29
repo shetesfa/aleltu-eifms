@@ -263,6 +263,9 @@ if ($userRole === 'super_admin') {
                 ['url' => BASE_URL . '/modules/employees/attendance.php', 'label' => t('nav.attendance', 'Staff Attendance'),    'roles' => ['general_manager', 'hr_officer']],
                 ['url' => BASE_URL . '/modules/employees/leave.php',      'label' => t('nav.leave_requests', 'Leave Requests'), 'roles' => ['general_manager', 'hr_officer']],
                 ['url' => BASE_URL . '/modules/employees/tasks.php',      'label' => t('nav.tasks', 'Assigned Tasks'),           'roles' => ['general_manager', 'hr_officer']],
+                ['url' => BASE_URL . '/modules/finance/payroll.php',      'label' => (current_locale()==='am'?'የሰራተኞች ወርሃዊ ደሞዝ':'Staff Payroll & Salaries'), 'roles' => ['hr_officer']],
+                ['url' => BASE_URL . '/modules/finance/staff_loans.php',  'label' => (current_locale()==='am'?'የሰራተኞች ብድርና ቅድመ ክፍያ':'Staff Loans & Advances'), 'roles' => ['hr_officer']],
+                ['url' => BASE_URL . '/modules/reports.php',              'label' => t('nav.reports', 'Executive Reports'),          'roles' => ['hr_officer']],
                 ['url' => BASE_URL . '/modules/employees/id_card.php',    'label' => t('nav.id_card', 'Digital ID Card'),        'roles' => null],
             ]
         ],

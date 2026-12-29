@@ -95,7 +95,12 @@ function require_role(array|string $allowedRoles): void
             ? 'ይህን ገጽ ለማየት ፈቃድ የለዎትም።'
             : 'You do not have permission to view this page.';
         $backLabel = current_locale() === 'am' ? 'ወደ ዳሽቦርድ ተመለስ' : 'Back to dashboard';
-        die('<!DOCTYPE html><html lang="' . h(current_locale()) . '"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>403</title><link rel="stylesheet" href="' . BASE_URL . '/assets/css/app.css"></head><body><div style="max-width:560px;margin:15vh auto 0;padding:24px" class="card"><h2 style="margin-top:0">403</h2><p class="text-muted">' . h($msg) . '</p><p><a href="' . $back . '">' . $backLabel . '</a></p></div></body></html>');
+        $roleLabel = current_locale() === 'am' ? 'የእርስዎ ሚና' : 'Your role';
+        $roleName = (string)(current_user()['role'] ?? current_user()['role_name'] ?? '');
+        $goBackLabel = current_locale() === 'am' ? 'ወደ ኋላ ተመለስ' : 'Go back';
+        die('<!DOCTYPE html><html lang="' . h(current_locale()) . '"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>403</title><link rel="stylesheet" href="' . BASE_URL . '/assets/css/app.css"></head><body><div style="max-width:560px;margin:15vh auto 0;padding:24px" class="card"><h2 style="margin-top:0">403</h2><p class="text-muted">' . h($msg) . '</p>'
+            . ($roleName !== '' ? '<p class="text-muted">' . h($roleLabel) . ': <strong>' . h($roleName) . '</strong></p>' : '')
+            . '<p><a href="#" onclick="history.back();return false;">' . h($goBackLabel) . '</a> &bull; <a href="' . $back . '">' . h($backLabel) . '</a></p></div></body></html>');
     }
 }
 

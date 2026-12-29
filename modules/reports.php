@@ -2,7 +2,7 @@
 require_once __DIR__ . '/../includes/functions.php';
 require_once __DIR__ . '/../includes/charts.php';
 require_once __DIR__ . '/../includes/auth.php';
-require_role(['super_admin', 'general_manager']);
+require_role(['super_admin', 'general_manager', 'hr_officer']);
 require_once __DIR__ . '/../includes/header.php';
 
 // ---- Milk yield, last 7 days ----
@@ -118,6 +118,32 @@ $expenseValues = array_map(fn ($r) => round((float) $r['total']), $expenseRows);
 <div class="card">
     <h3><?= current_locale() === 'am' ? 'ዋና ዋና የወጪ ዓይነቶች (የተፈቀዱ ወጪዎች በብር)' : 'Top Expense Categories (approved, all-time, ETB)' ?></h3>
     <?= svg_bar_chart($expenseLabels, $expenseValues) ?>
+</div>
+
+<?php
+// ---- HR summary (hr_officer / GM / super_admin) ----
+$hrCounts = db()->query("SELECT SUM(status IN ('active','on_leave')) AS active_cnt, SUM(status='terminated') AS terminated_cnt, SUM(department_id IS NULL AND status IN ('active','on_leave')) AS no_dept_cnt FROM employees")->fetch();
+$hrDraft = db()->query("SELECT COUNT(*) AS runs, COALESCE(SUM(p.net_pay),0) AS net FROM fin_payroll_runs r LEFT JOIN fin_payslips p ON p.payroll_run_id=r.id WHERE r.status='draft'")->fetch();
+try { $hrLoans = (float) db()->query("SELECT COALESCE(SUM(remaining_amount),0) FROM fin_staff_loans WHERE status='active'")->fetchColumn(); }
+catch (Throwable) { $hrLoans = 0.0; }
+$hrPendingLeave = (int) db()->query("SELECT COUNT(*) FROM leave_requests WHERE status='pending'")->fetchColumn();
+?>
+<div class="card">
+    <h3><?= current_locale() === 'am' ? 'የሰራተኞች (HR) ማጠቃለያ' : 'Human Resources Summary' ?></h3>
+    <p><?= current_locale() === 'am' ? 'ንቁ ሰራተኞች' : 'Active staff' ?>: <strong><?= (int)($hrCounts['active_cnt'] ?? 0) ?></strong>
+       &bull; <?= current_locale() === 'am' ? 'የተሰናበቱ' : 'Terminated' ?>: <strong><?= (int)($hrCounts['terminated_cnt'] ?? 0) ?></strong>
+       &bull; <?= current_locale() === 'am' ? 'መምሪያ የሌላቸው ንቁ' : 'Active without department' ?>: <strong><?= (int)($hrCounts['no_dept_cnt'] ?? 0) ?></strong></p>
+    <p><?= current_locale() === 'am' ? 'ረቂቅ ደመወዝ ዙሮች' : 'Draft payroll runs' ?>: <strong><?= (int)$hrDraft['runs'] ?></strong>
+       (<?= number_format((float)$hrDraft['net'], 2) ?> ETB)
+       &bull; <?= current_locale() === 'am' ? 'ያልተከፈለ የሰራተኞች ብድር' : 'Staff loans outstanding' ?>: <strong><?= number_format($hrLoans, 2) ?> ETB</strong>
+       &bull; <?= current_locale() === 'am' ? 'በጥበቃ ላይ ያሉ የፈቃድ ጥያቄዎች' : 'Pending leave requests' ?>: <strong><?= $hrPendingLeave ?></strong></p>
+    <p>
+        <a class="btn secondary" href="<?= BASE_URL ?>/modules/finance/payroll.php"><?= current_locale() === 'am' ? 'ደመወዝ' : 'Payroll' ?></a>
+        <a class="btn secondary" href="<?= BASE_URL ?>/modules/finance/staff_loans.php"><?= current_locale() === 'am' ? 'የሰራተኞች ብድር' : 'Staff Loans' ?></a>
+        <a class="btn secondary" href="<?= BASE_URL ?>/modules/employees/list.php"><?= current_locale() === 'am' ? 'የሰራተኞች ዝርዝር' : 'Employee Directory' ?></a>
+        <a class="btn secondary" href="<?= BASE_URL ?>/modules/employees/attendance.php"><?= current_locale() === 'am' ? 'መገኘት' : 'Attendance' ?></a>
+        <a class="btn secondary" href="<?= BASE_URL ?>/modules/employees/leave.php"><?= current_locale() === 'am' ? 'ፈቃድ' : 'Leave' ?></a>
+    </p>
 </div>
 
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

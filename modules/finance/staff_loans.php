@@ -1,14 +1,17 @@
 <?php
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
-require_role(['general_manager', 'finance_officer', 'super_admin']);
+require_role(['general_manager', 'finance_officer', 'super_admin', 'hr_officer']);
+// HR views loans for payroll preparation; issuing/repaying moves cash and
+// stays finance/GM/admin.
+$canExecuteLoans = has_role(['general_manager', 'finance_officer', 'super_admin']);
 
 $currentUser = current_user();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
-        if (isset($_POST['issue_loan'])) {
+        if (isset($_POST['issue_loan']) && $canExecuteLoans) {
             $empId       = (int)$_POST['employee_id'];
             $loanType    = trim($_POST['loan_type'] ?? 'salary_advance');
             $amount      = (float)$_POST['amount'];
@@ -86,7 +89,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             log_activity('finance', 'create', 'fin_staff_loans', $loanId, "Issued {$amount} ETB {$loanType} to {$emp['full_name']}");
             flash(current_locale() === 'am' ? "✓ የ {$amount} ETB {$loanTypeLabel} በሰራተኛዋ ስም በይፋ ተመዝግቧል!" : 'Staff loan recorded successfully.');
-        } elseif (isset($_POST['record_repayment'])) {
+        } elseif (isset($_POST['record_repayment']) && $canExecuteLoans) {
             $loanId    = (int)$_POST['loan_id'];
             $repayAmt  = (float)$_POST['repay_amount'];
             $repayDate = trim($_POST['repayment_date'] ?? date('Y-m-d'));

@@ -68,9 +68,9 @@ $autoEmpNum = employee_generate_number();
 
         <div class="form-row">
             <div class="form-group">
-                <label><?= current_locale() === 'am' ? 'የስራ ክፍል (ዲፓርትመንት)' : 'Department' ?></label>
-                <select name="department_id">
-                    <option value="">— <?= current_locale() === 'am' ? 'ያልተመደበ' : 'None' ?> —</option>
+                <label><?= current_locale() === 'am' ? 'የስራ ክፍል (ዲፓርትመንት) *' : 'Department *' ?></label>
+                <select name="department_id" required>
+                    <option value="">— <?= current_locale() === 'am' ? 'ምረጥ' : 'Select department' ?> —</option>
                     <?php foreach ($departments as $d): ?>
                         <option value="<?= (int) $d['id'] ?>"><?= h($d['name']) ?></option>
                     <?php endforeach; ?>
