@@ -140,6 +140,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['edit_user'])) {
     csrf_verify();
     $uid     = (int) $_POST['user_id'];
     $name    = trim($_POST['name'] ?? '');
+    $email   = trim($_POST['email'] ?? '');
     $role_id = (int) ($_POST['role_id'] ?? 0);
     $dept_id = ($_POST['department_id'] ?? '') !== '' ? (int) $_POST['department_id'] : null;
 
@@ -162,8 +163,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['edit_user'])) {
         flash(current_locale() === 'am'
             ? 'ከሰራተኛ መዝገብ ጋር የተያያዘ ተጠቃሚ ወደ የበላይ ኃላፊ (super_admin) ሊሻሻል አይችልም። መጀመሪያ ትስስሩን ይፍቱ ወይም የተለየ አካውንት ይፍጠሩ።'
             : 'An employee-linked user cannot be promoted to super_admin. Unlink the employee record first or create a separate account.', 'error');
+    } elseif ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        flash(current_locale() === 'am' ? 'ኢሜይሉ ትክክል አይደለም።' : 'Email address is not valid.', 'error');
+    } elseif ($email !== '' && (function () use ($email, $uid) {
+        $c = db()->prepare("SELECT COUNT(*) FROM users WHERE email = ? AND id <> ?");
+        $c->execute([$email, $uid]);
+        return (int)$c->fetchColumn() > 0;
+    })()) {
+        flash(current_locale() === 'am' ? 'ይህ ኢሜይል በሌላ ተጠቃሚ ተይዟል።' : 'That email is already used by another user.', 'error');
     } elseif ($name !== '' && $role_id > 0) {
-        db()->prepare("UPDATE users SET name = ?, role_id = ?, department_id = ? WHERE id = ?")->execute([$name, $role_id, $dept_id, $uid]);
+        if ($email !== '') {
+            db()->prepare("UPDATE users SET name = ?, email = ?, role_id = ?, department_id = ? WHERE id = ?")->execute([$name, $email, $role_id, $dept_id, $uid]);
+        } else {
+            db()->prepare("UPDATE users SET name = ?, role_id = ?, department_id = ? WHERE id = ?")->execute([$name, $role_id, $dept_id, $uid]);
+        }
         log_activity('admin', 'update', 'users', $uid, "User profile updated by admin");
         flash("User updated.");
     } else {
@@ -233,7 +246,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['link_employee']) || 
 
 require_once __DIR__ . '/../../includes/header.php';
 
-$users = db()->query(
+$searchQ = trim($_GET['q'] ?? '');
+$userWhere = '';
+$userParams = [];
+if ($searchQ !== '') {
+    $userWhere = "WHERE (u.name LIKE ? OR u.email LIKE ? OR r.name LIKE ? OR d.name LIKE ?)";
+    $like = '%' . $searchQ . '%';
+    $userParams = [$like, $like, $like, $like];
+}
+$usersStmt = db()->prepare(
     "SELECT u.id, u.name, u.email, u.is_active, u.two_factor_enabled, u.last_login_at, u.created_at,
             r.name AS role_name, r.id AS role_id,
             d.name AS department_name, d.id AS department_id,
@@ -243,8 +264,11 @@ $users = db()->query(
      JOIN roles r ON r.id = u.role_id
      LEFT JOIN departments d ON d.id = u.department_id
      LEFT JOIN employees e ON e.id = (SELECT MIN(e2.id) FROM employees e2 WHERE e2.user_id = u.id)
+     {$userWhere}
      ORDER BY u.created_at DESC"
-)->fetchAll();
+);
+$usersStmt->execute($userParams);
+$users = $usersStmt->fetchAll();
 
 $roles = db()->query("SELECT id, name, description FROM roles ORDER BY name")->fetchAll();
 $unlinkedEmployees = db()->query(
@@ -265,6 +289,12 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
     <div class="flash error"><?= h($error) ?></div>
 <?php endif; ?>
 
+<form method="get" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+    <input type="text" name="q" value="<?= h($searchQ) ?>" placeholder="<?= current_locale() === 'am' ? 'ስም፣ ኢሜይል፣ ሚና ወይም መምሪያ ፈልግ…' : 'Search name, email, role or department…' ?>" style="min-width:280px">
+    <button class="btn secondary" type="submit">🔍 <?= current_locale() === 'am' ? 'ፈልግ' : 'Search' ?></button>
+    <?php if ($searchQ !== ''): ?><a class="btn secondary" href="<?= BASE_URL ?>/modules/admin/users.php"><?= current_locale() === 'am' ? 'አጽዳ' : 'Clear' ?></a>
+    <span class="text-muted" style="align-self:center"><?= count($users) ?> <?= current_locale() === 'am' ? 'ተገኝቷል' : 'found' ?></span><?php endif; ?>
+</form>
 <div class="card" style="padding:0;overflow:hidden">
     <table>
         <thead>
@@ -337,7 +367,7 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
                 </td>
                 <td>
                     <button class="btn secondary" style="padding:4px 10px;font-size:12px;margin-bottom:0"
-                        onclick="openEdit(<?= $u['id'] ?>, <?= h(json_encode($u['name'])) ?>, <?= $u['role_id'] ?>, <?= $u['department_id'] ?: 'null' ?>)">
+                        onclick="openEdit(<?= $u['id'] ?>, <?= h(json_encode($u['name'])) ?>, <?= h(json_encode($u['email'])) ?>, <?= $u['role_id'] ?>, <?= $u['department_id'] ?: 'null' ?>)">
                         ✏️ <?= h(t('common.edit', 'Edit')) ?>
                     </button>
                     <?php if ($u['two_factor_enabled']): ?>
@@ -367,6 +397,7 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
                 </td>
             </tr>
         <?php endforeach; ?>
+        <?php if (empty($users)): ?><tr><td colspan="9" class="text-muted"><?= current_locale() === 'am' ? 'ምንም ተጠቃሚ አልተገኘም።' : 'No users match this search.' ?></td></tr><?php endif; ?>
         </tbody>
     </table>
 </div>
@@ -424,6 +455,10 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
                 <label><?= current_locale() === 'am' ? 'ሙሉ ስም *' : 'Full Name *' ?></label>
                 <input type="text" name="name" id="edit_name" required>
             </div>
+            <div class="form-group">
+                <label><?= current_locale() === 'am' ? 'ኢሜይል (የመግቢያ ስም)' : 'Email (login name)' ?></label>
+                <input type="email" name="email" id="edit_email">
+            </div>
             <div class="form-row">
                 <div class="form-group">
                     <label><?= current_locale() === 'am' ? 'የስራ ሚና *' : 'Role *' ?></label>
@@ -452,9 +487,10 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
 </div>
 
 <script>
-function openEdit(id, name, roleId, deptId) {
+function openEdit(id, name, email, roleId, deptId) {
     document.getElementById('edit_user_id').value = id;
     document.getElementById('edit_name').value = name;
+    document.getElementById('edit_email').value = email ?? '';
     document.getElementById('edit_role_id').value = roleId;
     document.getElementById('edit_dept_id').value = deptId ?? '';
     document.getElementById('modal-edit').style.display = 'flex';

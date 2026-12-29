@@ -48,6 +48,8 @@ $phpVer   = phpversion();
 $dbVer    = db()->query("SELECT VERSION()")->fetchColumn();
 $userCount = db()->query("SELECT COUNT(*) FROM users WHERE is_active=1")->fetchColumn();
 $empCount  = db()->query("SELECT COUNT(*) FROM employees WHERE status='active'")->fetchColumn();
+$empOnLeave = db()->query("SELECT COUNT(*) FROM employees WHERE status='on_leave'")->fetchColumn();
+$empTerminated = db()->query("SELECT COUNT(*) FROM employees WHERE status='terminated'")->fetchColumn();
 ?>
 
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
@@ -59,7 +61,10 @@ $empCount  = db()->query("SELECT COUNT(*) FROM employees WHERE status='active'")
     <div class="kpi"><div class="label">PHP <?= current_locale() === 'am' ? 'ስሪት' : 'Version' ?></div><div class="value" style="font-size:16px"><?= h($phpVer) ?></div></div>
     <div class="kpi"><div class="label">MySQL <?= current_locale() === 'am' ? 'ስሪት' : 'Version' ?></div><div class="value" style="font-size:16px"><?= h($dbVer) ?></div></div>
     <div class="kpi"><div class="label"><?= current_locale() === 'am' ? 'ንቁ ተጠቃሚዎች' : 'Active Users' ?></div><div class="value"><?= (int)$userCount ?></div></div>
-    <div class="kpi"><div class="label"><?= h(t('emp.active_staff', 'Active Employees')) ?></div><div class="value"><?= (int)$empCount ?></div></div>
+    <div class="kpi"><div class="label"><?= h(t('emp.active_staff', 'Active Employees')) ?></div><div class="value"><?= (int)$empCount ?></div>
+        <small class="text-muted"><?= current_locale() === 'am'
+            ? 'ንቁ ብቻ፤ በፈቃድ ላይ ' . (int)$empOnLeave . '፣ የተሰናበቱ ' . (int)$empTerminated . ' አልተቆጠሩም። በክፍለ-ጊዜው ውስጥ የተሰናበተ ሰራተኛ የመጨረሻ ደመወዙ በደመወዝ ዝርዝር ውስጥ ሊታይ ይችላል።'
+            : 'Active only; on leave ' . (int)$empOnLeave . ' and terminated ' . (int)$empTerminated . ' are not counted. Someone terminated during a pay period can still appear in that payroll run for final pay.' ?></small></div>
 </div>
 
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
