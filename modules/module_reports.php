@@ -128,7 +128,7 @@ if (($_GET['export'] ?? '') === 'csv') {
                                    JOIN employees e ON e.id = p.employee_id
                                    LEFT JOIN departments d ON d.id = e.department_id
                                    JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
-                                   WHERE r.status = 'finalized' AND r.period_start <= ? AND r.period_end >= ?
+                                   WHERE r.status IN ('draft','finalized') AND r.period_start <= ? AND r.period_end >= ?
                                    ORDER BY r.id DESC, e.full_name");
             $rows->execute([$to, $from]);
             foreach ($rows->fetchAll(PDO::FETCH_NUM) as $r) fputcsv($out, array_map('csv_safe_cell', $r));
@@ -407,11 +407,13 @@ elseif ($mod === 'warehouse'):
 
     $totalItems = count($stockRows);
     $lowStockCount = count(array_filter($stockRows, fn($r) => (float)$r['cur_stock'] < (float)$r['min_lim']));
-    $totalStockUnits = array_sum(array_column($stockRows, 'cur_stock'));
+    $stockByUnit = [];
+    foreach ($stockRows as $r) { $u = $r['unit'] ?: 'unit'; $stockByUnit[$u] = ($stockByUnit[$u] ?? 0) + (float)$r['cur_stock']; }
+    $totalStockUnits = implode(' · ', array_map(fn($u,$q) => number_format($q,1) . ' ' . $u, array_keys($stockByUnit), $stockByUnit)) ?: '0'; // never sum kg+liters+pcs
 ?>
 <div class="kpi-row" style="margin-bottom:16px">
     <div class="kpi" style="border-left:4px solid var(--primary)"><div class="label">📦 <?= current_locale()==='am'?'ጠቅላላ የዕቃዎች ካታሎግ':'Total Stock Catalog' ?></div><div class="value"><?= $totalItems ?> <?= current_locale()==='am'?'ዕቃዎች':'items' ?></div></div>
-    <div class="kpi" style="border-left:4px solid #1565c0"><div class="label">📊 <?= current_locale()==='am'?'በመጋዘን ያለ ጠቅላላ ክምችት':'Total Units On Hand' ?></div><div class="value"><?= number_format($totalStockUnits, 1) ?></div></div>
+    <div class="kpi" style="border-left:4px solid #1565c0"><div class="label">📊 <?= current_locale()==='am'?'በመጋዘን ያለ ጠቅላላ ክምችት':'Total Units On Hand' ?></div><div class="value" style="font-size:15px"><?= h($totalStockUnits) ?></div></div>
     <div class="kpi" style="border-left:4px solid <?= $lowStockCount > 0 ? '#b3261e' : '#2e7d32' ?>"><div class="label">⚠️ <?= current_locale()==='am'?'የእጥረት ማስጠንቀቂያዎች':'Low Stock Alerts' ?></div><div class="value" style="color:<?= $lowStockCount > 0 ? '#b3261e' : '#2e7d32' ?>"><?= $lowStockCount ?></div></div>
     <div class="kpi" style="border-left:4px solid #2e7d32"><div class="label">🏪 <?= current_locale()==='am'?'ዋና መጋዘን':'Central Warehouse' ?></div><div class="value"><?= current_locale()==='am'?'አለልቱ ማዕከል':'Aleltu Hub' ?></div></div>
 </div>
@@ -444,14 +446,14 @@ elseif ($mod === 'warehouse'):
 <?php
 // ---- 4. PAYROLL & SALARIES REPORT ----
 elseif ($mod === 'payroll'):
-    // Finalized runs only: draft previews must not inflate salary totals.
+    // Draft + finalized, status shown per row: draft is owed money, labelled draft (not paid).
     $stmt = db()->prepare("SELECT r.period_start, r.period_end, r.status AS run_status, p.employee_id, e.full_name, e.employee_number, d.name AS department,
                                   p.base_salary, p.daily_rate, p.days_present, p.net_pay, p.total_paid, GREATEST(p.net_pay - p.total_paid, 0) AS remaining
                            FROM fin_payslips p
                            JOIN employees e ON e.id = p.employee_id
                            LEFT JOIN departments d ON d.id = e.department_id
                            JOIN fin_payroll_runs r ON r.id = p.payroll_run_id
-                           WHERE r.status = 'finalized' AND r.period_start <= ? AND r.period_end >= ?
+                           WHERE r.status IN ('draft','finalized') AND r.period_start <= ? AND r.period_end >= ?
                            ORDER BY r.id DESC, e.full_name");
     $stmt->execute([$to, $from]);
     $payRows = $stmt->fetchAll();
@@ -487,7 +489,7 @@ elseif ($mod === 'payroll'):
                 <td><span class="badge dry"><?= h($r['run_status']) ?></span></td>
             </tr>
         <?php endforeach; ?>
-        <?php if (empty($payRows)): ?><tr><td colspan="10" class="text-muted">No payroll runs in this date range.</td></tr><?php endif; ?>
+        <?php if (empty($payRows)): ?><tr><td colspan="10" class="text-muted">No draft or finalized payroll runs in this date range.</td></tr><?php endif; ?>
         </tbody>
     </table>
 </div>

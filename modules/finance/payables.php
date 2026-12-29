@@ -80,10 +80,17 @@ $pos = db()->query(
 <!-- Total KPI -->
 <div class="kpi-row" style="margin-bottom:20px;display:flex;gap:16px;flex-wrap:wrap">
     <div class="kpi card" style="border-left:5px solid #c62828;flex:1;min-width:240px">
-        <div class="label" style="color:#c62828;font-size:13px">🔴 <?= current_locale() === 'am' ? 'ጠቅላላ ለአቅራቢዎች የሚፈለግ ዕዳ' : 'Total Outstanding to Suppliers' ?></div>
+        <div class="label" style="color:#c62828;font-size:13px">🔴 <?= current_locale() === 'am' ? 'ጠቅላላ ለአቅራቢዎች የሚፈለግ ዕዳ' : 'Total Outstanding (all payables)' ?></div>
         <div class="value" style="color:#c62828;font-size:24px;font-weight:800;margin-top:4px">
-            <?= number_format($data['total_payable'], 2) ?> ETB</div><div style="font-size:12px">Suppliers <?= number_format($data['supplier_payable'] ?? 0,2) ?> + Draft payroll net <?= number_format($data['payroll_net_due'] ?? 0,2) ?> + Employer pension <?= number_format($data['payroll_employer_pension_due'] ?? 0,2) ?>
-        </div>
+            <?= number_format($data['total_payable'], 2) ?> ETB</div>
+            <div style="font-size:12px;line-height:1.7">
+                Suppliers <?= number_format($data['supplier_payable'] ?? 0,2) ?>
+                + Payroll net <?= number_format($data['payroll_net_due'] ?? 0,2) ?>
+                + Employer pension <?= number_format($data['payroll_employer_pension_due'] ?? 0,2) ?>
+                + Employee pension &amp; tax <?= number_format($data['payroll_statutory_due'] ?? 0,2) ?>
+                + Bank debt (principal + unpaid/accrued interest) <?= number_format($data['bank_debt_due'] ?? 0,2) ?>
+                = <strong><?= number_format(($data['supplier_payable'] ?? 0) + ($data['payroll_net_due'] ?? 0) + ($data['payroll_employer_pension_due'] ?? 0) + ($data['payroll_statutory_due'] ?? 0) + ($data['bank_debt_due'] ?? 0),2) ?> ETB</strong>
+            </div>
     </div>
     <div class="kpi card" style="border-left:5px solid #0288d1;flex:1;min-width:240px">
         <div class="label" style="color:#0288d1;font-size:13px">🏢 <?= current_locale() === 'am' ? 'ዕዳ ያለባቸው አቅራቢዎች ብዛት' : 'Suppliers with Pending Balances' ?></div>

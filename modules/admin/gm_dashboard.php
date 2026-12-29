@@ -186,11 +186,9 @@ $deptProf = finance_department_profitability($filterStart, $filterEnd);
                         </div>
                     </div>
 
-                    <?php if ($d['revenue'] > 0): ?>
-                        <div style="font-size:11px;color:var(--text-muted);text-align:right">
-                            <?= current_locale() === 'am' ? 'የትርፍ ምጣኔ (Margin):' : 'Margin:' ?> <strong><?= $d['margin'] ?>%</strong>
-                        </div>
-                    <?php endif; ?>
+                    <div style="font-size:11px;color:var(--text-muted);text-align:right">
+                        <?= current_locale() === 'am' ? 'የትርፍ ምጣኔ (Margin):' : 'Margin:' ?> <strong><?= $d['margin'] === null ? 'n/a' : $d['margin'] . '%' ?></strong>
+                    </div>
                 </div>
 
                 <button type="button" onclick="event.stopPropagation();openDeptModal('<?= $dKey ?>')" class="btn secondary" style="width:100%;margin-top:10px;padding:5px 8px;font-size:11.5px;display:flex;align-items:center;justify-content:center;gap:4px">
@@ -446,7 +444,7 @@ function openDeptModal(deptKey) {
     const credit = Number(d.credit_unpaid || Math.max(0, rev - cash));
     const exp = Number(d.expense || 0);
     const net = Number(d.net_profit || (rev - exp));
-    const margin = Number(d.margin || 0);
+    const margin = (d.margin === null || d.margin === undefined) ? null : Number(d.margin);
 
     document.getElementById('modalGrossRevenue').innerText = rev.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) + ' ETB';
     document.getElementById('modalRevenueSplit').innerHTML = '<strong>ጥሬ ገንዘብ:</strong> ' + cash.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) + ' ETB | <span style="color:#e65100"><strong>በብድር:</strong> ' + credit.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) + ' ETB</span>';
@@ -457,7 +455,7 @@ function openDeptModal(deptKey) {
     netEl.innerText = (net > 0 ? '+' : '') + net.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2}) + ' ETB';
     netEl.style.color = (net >= 0) ? '#2e7d32' : '#c62828';
 
-    document.getElementById('modalMargin').innerText = 'የትርፍ ምጣኔ (Margin): ' + margin + '%';
+    document.getElementById('modalMargin').innerText = 'የትርፍ ምጣኔ (Margin): ' + (margin === null ? 'n/a' : margin + '%');
 
     // Populate Revenues
     const revRows = (d.breakdown && d.breakdown.revenues) ? d.breakdown.revenues : [];

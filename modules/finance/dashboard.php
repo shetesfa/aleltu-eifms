@@ -57,7 +57,8 @@ $stmtPurch = db()->prepare("SELECT COALESCE(SUM(amount_paid), 0) FROM fin_purcha
 $stmtPurch->execute([$yearStart]);
 $ytdPurchases = (float)$stmtPurch->fetchColumn();
 
-$ytdProfit = $ytdRev - ($ytdExp + $ytdSal + $ytdPurchases);
+// Purchases are inventory (balance sheet), not P&L expense until consumed/sold.
+$ytdProfit = $ytdRev - ($ytdExp + $ytdSal);
 
 // Department cost summary for current month (all units)
 $unitCostRows = db()->query(
@@ -139,7 +140,7 @@ $specialGifts = (float)db()->query("SELECT COALESCE(SUM(amount), 0) FROM fin_exp
     <?php foreach (($byMethod['_accounts'] ?? []) as $acc): 
         $accMethod = match($acc['type']) { 'bank' => 'bank', 'mobile' => 'telebirr', default => 'cash' };
     ?>
-    <a href="<?= BASE_URL ?>/modules/finance/ledger.php?method=<?= $accMethod ?>&account_id=<?= (int)$acc['id'] ?>" style="text-decoration:none;color:inherit;flex:1">
+    <a href="<?= BASE_URL ?>/modules/finance/ledger.php?method=<?= $accMethod ?><?= !empty($acc['id']) ? '&account_id=' . (int)$acc['id'] : '' ?>" style="text-decoration:none;color:inherit;flex:1">
         <div class="kpi" style="cursor:pointer;border-top:3px solid var(--primary)">
             <div class="label"><?= $acc['type']==='bank' ? '🏦' : ($acc['type']==='mobile'?'📱':'💵') ?> <?= h($acc['name']) ?></div>
             <div class="value" style="color:<?= $acc['balance']>=0 ? 'var(--primary)' : '#b3261e' ?>">

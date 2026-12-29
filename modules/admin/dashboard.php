@@ -110,7 +110,7 @@ require_once __DIR__ . '/../../includes/header.php';
                             <strong style="color:<?= $isProf ? '#2e7d32' : '#c62828' ?>;font-size:15px">
                                 <?= ($d['net_profit'] > 0 ? '+' : '') . number_format($d['net_profit'], 2) ?> ETB
                             </strong>
-                            <small class="text-muted" style="margin-left:6px">(ምጣኔ: <?= number_format($d['margin'], 1) ?>%)</small>
+                            <small class="text-muted" style="margin-left:6px">(ምጣኔ: <?= $d['margin'] === null ? 'n/a' : number_format($d['margin'], 1) . '%' ?>)</small>
                         </div>
                     </div>
                 </div>

@@ -1450,50 +1450,26 @@ function finance_balance_by_method(): array
 
         $balance = $opening + (float)($flows['inflow'] ?? 0) - (float)($flows['outflow'] ?? 0);
 
-        // Add unlinked transactions matching account type
-        if ($type === 'bank' && $acc['id'] === (int)(db()->query("SELECT MIN(id) FROM fin_bank_accounts WHERE account_type='bank'")->fetchColumn())) {
-            $unlinked = db()->query(
-                "SELECT direction, COALESCE(SUM(amount),0) AS total
-                 FROM fin_transactions WHERE bank_account_id IS NULL AND category != 'opening_balance' AND payment_method NOT IN ('cash', 'telebirr', 'mobile') GROUP BY direction"
-            )->fetchAll(PDO::FETCH_KEY_PAIR);
-            $balance += (float)($unlinked['inflow'] ?? 0) - (float)($unlinked['outflow'] ?? 0);
-        } elseif ($type === 'mobile' && $acc['id'] === (int)(db()->query("SELECT MIN(id) FROM fin_bank_accounts WHERE account_type='mobile'")->fetchColumn())) {
-            $unlinked = db()->query(
-                "SELECT direction, COALESCE(SUM(amount),0) AS total
-                 FROM fin_transactions WHERE bank_account_id IS NULL AND category != 'opening_balance' AND payment_method IN ('telebirr', 'mobile') GROUP BY direction"
-            )->fetchAll(PDO::FETCH_KEY_PAIR);
-            $balance += (float)($unlinked['inflow'] ?? 0) - (float)($unlinked['outflow'] ?? 0);
-        } elseif ($type === 'cash' && $acc['id'] === (int)(db()->query("SELECT MIN(id) FROM fin_bank_accounts WHERE account_type='cash'")->fetchColumn())) {
-            $unlinked = db()->query(
-                "SELECT direction, COALESCE(SUM(amount),0) AS total
-                 FROM fin_transactions WHERE bank_account_id IS NULL AND category != 'opening_balance' AND payment_method = 'cash' GROUP BY direction"
-            )->fetchAll(PDO::FETCH_KEY_PAIR);
-            $balance += (float)($unlinked['inflow'] ?? 0) - (float)($unlinked['outflow'] ?? 0);
-        }
-
         $result[$type] = ($result[$type] ?? 0.0) + $balance;
         $result['_accounts'][] = [
-            'id'      => $acc['id'],
+            'id'      => (int)$acc['id'],
             'name'    => $acc['bank_name'] ?: $acc['account_name'],
             'type'    => $type,
             'balance' => $balance,
         ];
     }
 
-    // Unlinked transactions of a type with NO account row must still count
-    // once in Total Money (Dec 28: 300 ETB cash expense vanished because no
-    // cash account existed). Types WITH an account already include their
-    // unlinked rows above (first account of the type), so no double-count.
-    $typesPresent = array_unique(array_column($result['_accounts'], 'type'));
+    // Unlinked transactions (bank_account_id IS NULL) must NEVER be
+    // attributed to a named account: a 'bank' row is not necessarily CBE
+    // (could be Oromia) and a 'telebirr' row must not inflate a bank card.
+    // Show each method as its own clearly-labelled pseudo-account so the
+    // total stays exact and no CBE/Telebirr balance is swapped/invented.
     $unlinkedByType = [
-        'bank'   => "payment_method NOT IN ('cash', 'telebirr', 'mobile')",
-        'mobile' => "payment_method IN ('telebirr', 'mobile')",
-        'cash'   => "payment_method = 'cash'",
+        'bank'   => ["payment_method NOT IN ('cash', 'telebirr', 'mobile')", 'Bank (unlinked — account not recorded)'],
+        'mobile' => ["payment_method IN ('telebirr', 'mobile')", 'Telebirr (unlinked — account not recorded)'],
+        'cash'   => ["payment_method = 'cash'", 'Cash (unlinked — account not recorded)'],
     ];
-    foreach ($unlinkedByType as $type => $methodFilter) {
-        if (in_array($type, $typesPresent, true)) {
-            continue;
-        }
+    foreach ($unlinkedByType as $type => [$methodFilter, $label]) {
         $unlinked = db()->query(
             "SELECT direction, COALESCE(SUM(amount),0) AS total
              FROM fin_transactions WHERE bank_account_id IS NULL AND {$methodFilter}
@@ -1503,8 +1479,8 @@ function finance_balance_by_method(): array
         if ($net !== 0.0) {
             $result[$type] += $net;
             $result['_accounts'][] = [
-                'id' => null, 'name' => ucfirst($type) . ' (unlinked)',
-                'type' => $type, 'balance' => $net,
+                'id' => null, 'name' => $label,
+                'type' => $type, 'balance' => $net, 'unlinked' => true,
             ];
         }
     }
@@ -6788,7 +6764,8 @@ function finance_department_profitability(?string $startDate = null, ?string $en
             "SELECT id, transaction_date, category, amount, payment_method, description
              FROM fin_transactions
              WHERE unit_tag = ? AND direction = 'outflow' 
-               AND category NOT IN ('internal_transfer')
+               AND category NOT IN ('internal_transfer', 'bank_loan_principal', 'purchase', 'expense', 'opening_balance', 'payroll_expense', 'pension_remittance', 'tax_remittance')
+               AND (category = 'bank_loan_interest' OR source_table IS NULL OR source_table NOT IN ('fin_expenses','fin_staff_loans','fin_bank_debts'))
                AND transaction_date BETWEEN ? AND ?
              ORDER BY transaction_date DESC"
         );
@@ -6800,7 +6777,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
             $amt = (float)$to['amount'];
             $txOutflow += $amt;
             // Only add if not duplicate category from direct expenses
-            if ($deptExp == 0 || $key === 'warehouse' || $key === 'distribution') {
+            if (true) {
                 $breakdown['expenses'][] = [
                     'id'          => $to['id'],
                     'date'        => $to['transaction_date'],
@@ -6815,7 +6792,11 @@ function finance_department_profitability(?string $startDate = null, ?string $en
 
         // Use the larger of direct expenses or transaction outflows for that unit
         // ($deptExp = operating expenses + non-owner withdrawals; owner drawings excluded)
-        $unitOperationalCost = ($deptExp > 0 && ($key !== 'warehouse' && $key !== 'distribution')) ? $deptExp : max($deptExp, $txOutflow);
+        // P&L basis (same as income_statement): approved expense vouchers
+        // (advance/loan excluded above) + ledger-only costs incl. bank
+        // interest. Principal repayment and staff advances are balance-sheet
+        // movements, never a loss. Example: interest 100 => expense 100.
+        $unitOperationalCost = $deptExp + $txOutflow;
 
         // 5. Veterinary health & vaccination record costs (assigned to veterinary or unit)
         $vetRecordCost = 0.0;
@@ -6895,7 +6876,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
 
         $totalExpense = round($unitOperationalCost + $vetRecordCost + $payrollExp, 2);
         $netProfit    = round($totalRevenue - $totalExpense, 2);
-        $margin       = ($totalRevenue > 0) ? round(($netProfit / $totalRevenue) * 100, 1) : ($netProfit < 0 ? -100.0 : 0.0);
+        $margin       = ($totalRevenue > 0) ? round(($netProfit / $totalRevenue) * 100, 1) : null; // n/a, not -100%
         $creditUnpaid = max(0.0, round($totalRevenue - $cashCollected, 2));
 
         $summary[$key] = array_merge($meta, [
