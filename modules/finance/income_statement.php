@@ -321,22 +321,30 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
     // Outflows now include COGS + other outflows + non-operating withdrawals,
     // and other income is added, so this box always equals the table's
     // $netProfit. Owner drawings are NOT in the outflows (equity, memo only).
-    $totalAllOutflows = $totalCogs + $totalExpenses + $totalPayroll + $totalOtherOut + $totalWithdrawals;
-    $cleanNetProfit = $totalRevenue - $totalAllOutflows + $totalOtherIn;
+    // 2026-12-29: bank-loan interest is part of $totalOpEx in the detailed
+    // statement, but the cards summed the components by hand and left it out
+    // (interest 100 in the table, expense/net 0 on the cards). Derive the
+    // cards from the SAME totals as the table so they can never drift:
+    //   outflows = COGS + totalOpEx (expenses + payroll + other + interest)
+    //              + withdrawals
+    //   net      = revenue + other income - outflows = $netProfit
+    $totalAllInflows = $totalRevenue + $totalOtherIn;
+    $totalAllOutflows = $totalCogs + $totalOpEx + $totalWithdrawals;
+    $cleanNetProfit = $netProfit;
     ?>
     <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(210px, 1fr));gap:14px;align-items:center">
         <!-- 1. REVENUE -->
         <div style="background:rgba(46,125,50,0.07);border:2px solid #2e7d32;border-radius:8px;padding:14px;text-align:center">
             <div style="font-size:12px;font-weight:700;color:#2e7d32;text-transform:uppercase">🟢 1. ጠቅላላ የተገኘ ገቢ</div>
-            <div style="font-size:20px;font-weight:800;color:#2e7d32;margin-top:4px">+<?= number_format($totalRevenue, 2) ?> ETB</div>
-            <small class="text-muted" style="font-size:11px">ከምርት ሽያጭ የተገኘ</small>
+            <div style="font-size:20px;font-weight:800;color:#2e7d32;margin-top:4px">+<?= number_format($totalAllInflows, 2) ?> ETB</div>
+            <small class="text-muted" style="font-size:11px">ከምርት ሽያጭ የተገኘ (<?= number_format($totalRevenue,0) ?>)<?php if ($totalOtherIn > 0): ?> + ሌላ ገቢ (<?= number_format($totalOtherIn,0) ?>)<?php endif; ?></small>
         </div>
 
         <!-- 2. EXPENSES -->
         <div style="background:rgba(198,40,40,0.07);border:2px solid #c62828;border-radius:8px;padding:14px;text-align:center">
             <div style="font-size:12px;font-weight:700;color:#c62828;text-transform:uppercase">🔴 2. ጠቅላላ የወጣ ወጪና ደሞዝ</div>
             <div style="font-size:20px;font-weight:800;color:#c62828;margin-top:4px">-<?= number_format($totalAllOutflows, 2) ?> ETB</div>
-            <small class="text-muted" style="font-size:11px">የስራ ማስኬጃ (<?= number_format($totalExpenses,0) ?>) + ደሞዝ (<?= number_format($totalPayroll,0) ?>) + COGS (<?= number_format($totalCogs,0) ?>) + ማውጣት (<?= number_format($totalWithdrawals,0) ?>)</small>
+            <small class="text-muted" style="font-size:11px">የስራ ማስኬጃ (<?= number_format($totalExpenses,0) ?>) + ደሞዝ (<?= number_format($totalPayroll,0) ?>) + COGS (<?= number_format($totalCogs,0) ?>)<?php if ($totalBankInterest > 0): ?> + የባንክ ወለድ (<?= number_format($totalBankInterest,0) ?>)<?php endif; ?><?php if ($totalOtherOut > 0): ?> + ሌላ ወጪ (<?= number_format($totalOtherOut,0) ?>)<?php endif; ?> + ማውጣት (<?= number_format($totalWithdrawals,0) ?>)</small>
         </div>
 
         <!-- 3. NET PROFIT / LOSS -->
@@ -498,6 +506,17 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
                 </td>
             </tr>
         <?php endforeach; ?>
+        <?php if ($totalBankInterest > 0): ?>
+            <tr>
+                <td style="padding:6px 24px">
+                    🏦 <?= current_locale() === 'am' ? 'የባንክ ብድር ወለድ (Bank Loan Interest)' : 'Bank Loan Interest' ?>
+                </td>
+                <td style="text-align:right;padding:6px 12px;color:var(--text-muted);font-size:12px">Finance Cost</td>
+                <td style="text-align:right;padding:6px 12px;color:#c62828">
+                    (<?= number_format($totalBankInterest, 2) ?>)
+                </td>
+            </tr>
+        <?php endif; ?>
         <tr style="border-top:1px solid var(--border);border-bottom:2px solid var(--border);font-weight:bold;background:rgba(21,101,192,0.05)">
             <td colspan="2" style="padding:10px 12px">
                 <?= current_locale() === 'am' ? 'ጠቅላላ የስራ ማስኬጃና የደሞዝ ወጪ (Total Operating Expenses & Payroll)' : 'Total Operating Expenses & Payroll' ?>
