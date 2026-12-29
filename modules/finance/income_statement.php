@@ -187,8 +187,8 @@ $otherInStmt = db()->prepare(
     "SELECT category, COALESCE(SUM(amount), 0) AS total
      FROM fin_transactions
      WHERE direction = 'inflow'
-       AND category NOT IN ('internal_transfer', 'transfer', 'opening_balance', 'የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ')
-       AND (source_table IS NULL OR source_table NOT IN ('dist_dispatches', 'fin_staff_loan_repayments', 'fin_staff_loans'))
+       AND category NOT IN ('internal_transfer', 'transfer', 'opening_balance', 'bank_loan_proceeds', 'cheque_deposit', 'የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ')
+       AND (source_table IS NULL OR source_table NOT IN ('dist_dispatches', 'fin_staff_loan_repayments', 'fin_staff_loans', 'fin_bank_debts'))
        AND transaction_date BETWEEN ? AND ?
      GROUP BY category"
 );
@@ -227,7 +227,10 @@ foreach ($otherOutRows as $oo) {
 // TOTAL OPERATING EXPENSES & NET PROFIT (VERSION 1: OPERATIONAL P&L)
 // Non-operating withdrawals reduce net profit but are not operating costs;
 // owner drawings never touch the P&L (equity — memo line only).
-$totalOpEx = $totalExpenses + $totalPayroll + $totalOtherOut;
+$interestStmt = db()->prepare("SELECT COALESCE(SUM(amount),0) FROM fin_transactions WHERE direction='outflow' AND category='bank_loan_interest' AND transaction_date BETWEEN ? AND ?");
+$interestStmt->execute([$dateFrom, $dateTo]);
+$totalBankInterest = (float)$interestStmt->fetchColumn();
+$totalOpEx = $totalExpenses + $totalPayroll + $totalOtherOut + $totalBankInterest;
 $operatingProfit = $grossProfit - ($totalExpenses + $totalPayroll);
 $netProfit = $grossProfit - $totalOpEx - $totalWithdrawals + $totalOtherIn;
 $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
@@ -239,7 +242,7 @@ $netMargin = $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0.0;
     $revenueRows = $cogsRows = $expenseRows = $withdrawalRows = $otherInRows = $otherOutRows = [];
     $totalRevenue = $totalCogs = $grossProfit = $grossMargin = 0.0;
     $totalExpenses = $totalWithdrawals = $totalOwnerDrawing = 0.0;
-    $totalLoansIssued = $totalLoanRepayments = 0.0;
+    $totalLoansIssued = $totalLoanRepayments = $totalBankInterest = 0.0;
     $totalPayroll = $totalOtherIn = $totalOtherOut = 0.0;
     $totalOpEx = $operatingProfit = $netProfit = $netMargin = 0.0;
 }

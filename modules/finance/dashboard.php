@@ -36,7 +36,7 @@ $stmtYtdRev = db()->prepare("SELECT COALESCE(SUM(amount_paid), 0) FROM dist_disp
 $stmtYtdRev->execute([$yearStart, $yearStart]);
 $ytdRevSales = (float)$stmtYtdRev->fetchColumn();
 // 2. Direct finance income transactions (excluding internal transfers and opening balance)
-$stmtOtherIn = db()->prepare("SELECT COALESCE(SUM(amount), 0) FROM fin_transactions WHERE direction='inflow' AND category NOT IN ('internal_transfer', 'transfer', 'opening_balance', 'የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ') AND (source_table IS NULL OR source_table NOT IN ('dist_dispatches','fin_staff_loan_repayments','fin_staff_loans')) AND transaction_date >= ?");
+$stmtOtherIn = db()->prepare("SELECT COALESCE(SUM(amount), 0) FROM fin_transactions WHERE direction='inflow' AND category NOT IN ('internal_transfer', 'transfer', 'opening_balance', 'bank_loan_proceeds', 'cheque_deposit', 'የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ') AND (source_table IS NULL OR source_table NOT IN ('dist_dispatches','fin_staff_loan_repayments','fin_staff_loans','fin_bank_debts')) AND transaction_date >= ?");
 $stmtOtherIn->execute([$yearStart]);
 $ytdOtherIn = (float)$stmtOtherIn->fetchColumn();
 $ytdRev      = $ytdRevSales + $ytdOtherIn;
@@ -45,6 +45,8 @@ $ytdRev      = $ytdRevSales + $ytdOtherIn;
 $stmtExp = db()->prepare("SELECT COALESCE(SUM(amount), 0) FROM fin_expenses WHERE status IN ('approved','paid') AND category NOT LIKE '%(Salary Advance)%' AND category NOT LIKE '%(Staff Loan)%' AND expense_date >= ?");
 $stmtExp->execute([$yearStart]);
 $ytdExp = (float)$stmtExp->fetchColumn();
+$stmtInt = db()->prepare("SELECT COALESCE(SUM(amount),0) FROM fin_transactions WHERE direction='outflow' AND category='bank_loan_interest' AND transaction_date >= ?");
+$stmtInt->execute([$yearStart]); $ytdExp += (float)$stmtInt->fetchColumn();
 // 4. Staff salaries paid (actual disbursed)
 $stmtSal = db()->prepare("SELECT COALESCE(SUM(total_paid), 0) FROM fin_payslips ps JOIN fin_payroll_runs pr ON pr.id = ps.payroll_run_id WHERE pr.period_start >= ?");
 $stmtSal->execute([$yearStart]);

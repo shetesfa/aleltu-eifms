@@ -1365,6 +1365,7 @@ function finance_record_transaction(
     } else {
         throw new InvalidArgumentException('Invalid transaction direction.');
     }
+    $amount = round($amount, 2);
     if (!is_finite($amount) || $amount <= 0) {
         throw new InvalidArgumentException('Transaction amount must be greater than zero.');
     }
@@ -1386,6 +1387,12 @@ function finance_record_transaction(
         }
     }
 
+    if ($bankAccountId) {
+        $tStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
+        $tStmt->execute([$bankAccountId]);
+        $aType = $tStmt->fetchColumn();
+        if ($aType) $paymentMethod = ($aType === 'cash') ? 'cash' : (($aType === 'mobile' || $aType === 'telebirr') ? 'telebirr' : 'bank');
+    }
     if ($normDirection === 'outflow' && strtolower(trim($category)) !== 'opening_balance') {
         finance_assert_sufficient_balance($bankAccountId, $amount);
     }
@@ -1436,19 +1443,19 @@ function finance_balance_by_method(): array
         if ($type === 'bank' && $acc['id'] === (int)(db()->query("SELECT MIN(id) FROM fin_bank_accounts WHERE account_type='bank'")->fetchColumn())) {
             $unlinked = db()->query(
                 "SELECT direction, COALESCE(SUM(amount),0) AS total
-                 FROM fin_transactions WHERE bank_account_id IS NULL AND payment_method NOT IN ('cash', 'telebirr', 'mobile') GROUP BY direction"
+                 FROM fin_transactions WHERE bank_account_id IS NULL AND category != 'opening_balance' AND payment_method NOT IN ('cash', 'telebirr', 'mobile') GROUP BY direction"
             )->fetchAll(PDO::FETCH_KEY_PAIR);
             $balance += (float)($unlinked['inflow'] ?? 0) - (float)($unlinked['outflow'] ?? 0);
         } elseif ($type === 'mobile' && $acc['id'] === (int)(db()->query("SELECT MIN(id) FROM fin_bank_accounts WHERE account_type='mobile'")->fetchColumn())) {
             $unlinked = db()->query(
                 "SELECT direction, COALESCE(SUM(amount),0) AS total
-                 FROM fin_transactions WHERE bank_account_id IS NULL AND payment_method IN ('telebirr', 'mobile') GROUP BY direction"
+                 FROM fin_transactions WHERE bank_account_id IS NULL AND category != 'opening_balance' AND payment_method IN ('telebirr', 'mobile') GROUP BY direction"
             )->fetchAll(PDO::FETCH_KEY_PAIR);
             $balance += (float)($unlinked['inflow'] ?? 0) - (float)($unlinked['outflow'] ?? 0);
         } elseif ($type === 'cash' && $acc['id'] === (int)(db()->query("SELECT MIN(id) FROM fin_bank_accounts WHERE account_type='cash'")->fetchColumn())) {
             $unlinked = db()->query(
                 "SELECT direction, COALESCE(SUM(amount),0) AS total
-                 FROM fin_transactions WHERE bank_account_id IS NULL AND payment_method = 'cash' GROUP BY direction"
+                 FROM fin_transactions WHERE bank_account_id IS NULL AND category != 'opening_balance' AND payment_method = 'cash' GROUP BY direction"
             )->fetchAll(PDO::FETCH_KEY_PAIR);
             $balance += (float)($unlinked['inflow'] ?? 0) - (float)($unlinked['outflow'] ?? 0);
         }
@@ -1722,21 +1729,25 @@ function finance_payables_summary(): array
 
     // Draft payroll is money already owed: net pay still unpaid +
     // employer pension on those slips (memo until finalized/paid).
-    $payrollDue = 0.0; $payrollNet = 0.0; $payrollPension = 0.0;
+    $payrollDue = 0.0; $payrollNet = 0.0; $payrollPension = 0.0; $payrollStatutory = 0.0;
     try {
         $row = db()->query(
             "SELECT COALESCE(SUM(GREATEST(ps.net_pay - COALESCE(ps.total_paid,0), 0)),0) AS net_due,
-                    COALESCE(SUM(COALESCE(ps.pension_employer, ps.base_salary * 0.11)),0) AS pension_due
+                    COALESCE(SUM(COALESCE(ps.pension_employer, ps.base_salary * 0.11)),0) AS pension_due,
+                    COALESCE(SUM(COALESCE(ps.pension_employee,0) + COALESCE(ps.tax_amount,0)),0) AS statutory_due
              FROM fin_payslips ps JOIN fin_payroll_runs pr ON pr.id = ps.payroll_run_id
              WHERE pr.status = 'draft'"
         )->fetch();
         $payrollNet = (float)($row['net_due'] ?? 0);
         $payrollPension = (float)($row['pension_due'] ?? 0);
-        $payrollDue = $payrollNet + $payrollPension;
+        $payrollStatutory = (float)($row['statutory_due'] ?? 0);
+        $payrollDue = $payrollNet + $payrollPension + $payrollStatutory;
     } catch (Throwable $e) { /* payroll tables not migrated yet */ }
-    return ['total_payable' => $total + $payrollDue, 'supplier_payable' => $total,
-            'payroll_net_due' => $payrollNet, 'payroll_employer_pension_due' => $payrollPension,
-            'by_supplier' => $bySupplier];
+    $bankDebtDue = 0.0;
+    try { $bankDebtDue = (float)db()->query("SELECT COALESCE(SUM(remaining_amount),0) FROM fin_bank_debts WHERE status='active'")->fetchColumn(); } catch (Throwable $e) {}
+    return ['total_payable' => $total + $payrollDue + $bankDebtDue, 'supplier_payable' => $total,
+            'payroll_net_due' => $payrollNet, 'payroll_employer_pension_due' => $payrollPension, 'payroll_statutory_due' => $payrollStatutory,
+            'bank_debt_due' => $bankDebtDue, 'by_supplier' => $bySupplier];
 }
 
 /**
@@ -1797,7 +1808,8 @@ function finance_dept_costs(string $unitTag, string $dateFrom, string $dateTo): 
         "SELECT category, COALESCE(SUM(amount),0) AS total
          FROM fin_transactions
          WHERE unit_tag = ? AND direction = 'outflow'
-           AND category NOT IN ('expense', 'purchase')
+           AND category NOT IN ('expense', 'purchase', 'bank_loan_principal', 'internal_transfer', 'opening_balance')
+           AND (source_table IS NULL OR source_table NOT IN ('fin_expenses','fin_contract_payments','fin_staff_loans'))
            AND transaction_date BETWEEN ? AND ?
          GROUP BY category ORDER BY total DESC"
     );
@@ -6366,7 +6378,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
             "SELECT id, transaction_date, amount, payment_method, description, category
              FROM fin_transactions
              WHERE unit_tag = ? AND direction = 'inflow' 
-               AND category NOT IN ('internal_transfer', 'sales_revenue', 'product_sales')
+               AND category NOT IN ('internal_transfer', 'sales_revenue', 'product_sales', 'opening_balance', 'bank_loan_proceeds', 'cheque_deposit', 'የሰራተኛ ብድር / ቅድመ ክፍያ መመለሻ') AND (source_table IS NULL OR source_table NOT IN ('fin_bank_debts','fin_staff_loan_repayments','fin_cheques'))
                AND transaction_date BETWEEN ? AND ?
              ORDER BY transaction_date DESC"
         );
