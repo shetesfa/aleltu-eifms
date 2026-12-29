@@ -9,13 +9,19 @@ $curEthYearNum  = eth_current_year();
 $curEthMonthNum = eth_current_month();
 
 $selEthYear  = isset($_GET['eth_year']) ? (int)$_GET['eth_year'] : $curEthYearNum;
-$selEthMonth = isset($_GET['eth_month']) ? (int)$_GET['eth_month'] : 0;
+// Default must match the selector: current month for operations, but
+// payroll defaults to the full Ethiopian year so the latest draft run
+// (often last month's period, e.g. Hidar net 21,395) is not hidden by
+// the current-month filter. Explicit eth_month/from always wins.
+$hasDateFilter = isset($_GET['eth_month']) || isset($_GET['from']) || isset($_GET['to']);
+$selEthMonth = isset($_GET['eth_month']) ? max(0, min(13, (int)$_GET['eth_month']))
+    : ($mod === 'payroll' && !$hasDateFilter ? 0 : $curEthMonthNum);
 
 if ($selEthMonth > 0) {
     $mRange = eth_month_range($selEthYear, $selEthMonth);
     $from = $mRange['from'];
     $to   = $mRange['to'];
-} elseif (isset($_GET['eth_year']) && !isset($_GET['from'])) {
+} elseif (($selEthMonth === 0 && $hasDateFilter) || ($mod === 'payroll' && !$hasDateFilter)) {
     $yRange = eth_year_range($selEthYear);
     $from = $yRange['from'];
     $to   = $yRange['to'];
@@ -217,7 +223,7 @@ require_once __DIR__ . '/../includes/header.php';
 <!-- Module Tabs -->
 <div style="display:flex;gap:6px;margin-bottom:16px;flex-wrap:wrap">
     <?php foreach ($allowedModules as $key => $label): ?>
-        <a href="?module=<?= $key ?>&from=<?= h($from) ?>&to=<?= h($to) ?>"
+        <a href="?module=<?= $key ?><?= $hasDateFilter ? '&eth_year=' . $selEthYear . '&eth_month=' . $selEthMonth : '' ?>"
            class="btn <?= $mod === $key ? '' : 'secondary' ?>" style="padding:7px 14px">
             <?= $label ?>
         </a>
@@ -249,7 +255,7 @@ require_once __DIR__ . '/../includes/header.php';
         </div>
 
         <button class="btn" type="submit" style="padding:7px 16px;background:#1e5631;border-color:#1e5631">🔍 ሪፖርት አውጣ</button>
-        <a href="?module=<?= h($mod) ?>&from=<?= h($from) ?>&to=<?= h($to) ?>&export=csv" class="btn secondary" style="padding:7px 14px">⬇ <?= h(t('common.export_csv', 'Export CSV')) ?></a>
+        <a href="?module=<?= h($mod) ?>&eth_year=<?= $selEthYear ?>&eth_month=<?= $selEthMonth ?>&export=csv" class="btn secondary" style="padding:7px 14px">⬇ <?= h(t('common.export_csv', 'Export CSV')) ?></a>
         <button class="btn secondary no-print" onclick="window.print();return false" style="padding:7px 14px">🖨 <?= h(t('common.print', 'Print')) ?></button>
 
         <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
@@ -258,7 +264,7 @@ require_once __DIR__ . '/../includes/header.php';
         </div>
     </form>
     <div style="margin-top:10px;font-size:12.5px;color:var(--text-muted);display:flex;gap:8px;align-items:center">
-        <span>የሪፖርት ክፍለ-ጊዜ፦ <strong style="color:var(--text)"><?= eth_date($from) ?> — <?= eth_date($to) ?></strong></span>
+        <span>የሪፖርት ክፍለ-ጊዜ፦ <strong style="color:var(--text)"><?= $selEthMonth === 0 ? ('ሙሉ ዓመት ' . $selEthYear . ' ዓ.ም') : ($ethMonths[$selEthMonth] . ' ' . $selEthYear . ' ዓ.ም') ?> (<?= eth_date($from) ?> — <?= eth_date($to) ?>)</strong></span>
     </div>
 </div>
 

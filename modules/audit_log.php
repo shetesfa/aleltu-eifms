@@ -15,7 +15,9 @@ $offset = ($page - 1) * $limit;
 // Build query with filters
 $where = ["a.created_at BETWEEN ? AND DATE_ADD(?, INTERVAL 1 DAY)"];
 $params = [$from, $to];
-if ($module) { $where[] = "a.module = ?"; $params[] = $module; }
+// 'employee' and 'employees' are the same module in old/new rows.
+if ($module === 'employee') $module = 'employees';
+if ($module) { $where[] = "CASE WHEN a.module='employee' THEN 'employees' ELSE a.module END = ?"; $params[] = $module; }
 if ($user_q) { $where[] = "(u.name LIKE ? OR u.email LIKE ?)"; $params[] = "%$user_q%"; $params[] = "%$user_q%"; }
 $whereSQL = 'WHERE ' . implode(' AND ', $where);
 
@@ -40,7 +42,7 @@ $stmt = db()->prepare("SELECT a.*, u.name AS user_name, u.email AS user_email FR
 $stmt->execute($params);
 $logs = $stmt->fetchAll();
 
-$modules = db()->query("SELECT DISTINCT module FROM audit_log ORDER BY module")->fetchAll(PDO::FETCH_COLUMN);
+$modules = db()->query("SELECT DISTINCT CASE WHEN module='employee' THEN 'employees' ELSE module END AS m FROM audit_log ORDER BY m")->fetchAll(PDO::FETCH_COLUMN);
 
 require_once __DIR__ . '/../includes/header.php';
 ?>
@@ -73,7 +75,7 @@ require_once __DIR__ . '/../includes/header.php';
 
 <div class="card">
     <div style="margin-bottom:10px;display:flex;justify-content:space-between">
-        <span class="text-muted"><?= current_locale() === 'am' ? 'የተገኙ መዝገቦች ብዛት: ' . number_format($total) : 'Showing ' . number_format($total) . ' records' ?></span>
+        <span class="text-muted"><?= $total ? number_format($offset + 1) . '–' . number_format(min($offset + $limit, $total)) . ' / ' . number_format($total) : '0' ?> <?= current_locale() === 'am' ? 'መዝገቦች' : 'records' ?></span>
         <?php if ($pages > 1): ?>
         <span><?= current_locale() === 'am' ? 'ገጽ ' . $page . ' ከ ' . $pages : 'Page ' . $page . ' of ' . $pages ?></span>
         <?php endif; ?>
@@ -108,7 +110,7 @@ require_once __DIR__ . '/../includes/header.php';
                     <small class="text-muted" style="font-size:10px"><?= h($l['created_at']) ?></small>
                 </td>
                 <td><?= h($l['user_name'] ?: (current_locale() === 'am' ? 'ሲስተም' : 'System')) ?></td>
-                <td><span class="badge"><?= h($l['module']) ?></span></td>
+                <td><span class="badge"><?= h($l['module'] === 'employee' ? 'employees' : $l['module']) ?></span></td>
                 <td><span class="badge <?= $actionClass ?>"><?= h($l['action']) ?></span></td>
                 <td class="text-muted" style="font-size:12px"><?= h($l['record_table'] ?? $l['table_name'] ?? '') ?></td>
                 <td class="text-muted" style="font-size:12px"><?= $l['record_id'] ?: '—' ?></td>
@@ -124,10 +126,12 @@ require_once __DIR__ . '/../includes/header.php';
 
     <?php if ($pages > 1): ?>
     <div style="display:flex;gap:6px;margin-top:16px;flex-wrap:wrap">
-        <?php for ($p = 1; $p <= min($pages, 20); $p++): ?>
+        <?php if ($page > 1): ?><a href="?<?= http_build_query(array_merge($_GET, ['page'=>$page-1])) ?>" class="btn secondary" style="padding:4px 10px;font-size:12px">←</a><?php endif; ?>
+        <?php for ($p = max(1, $page - 5); $p <= min($pages, $page + 5); $p++): ?>
             <a href="?<?= http_build_query(array_merge($_GET, ['page'=>$p])) ?>"
                class="btn secondary" style="padding:4px 10px;font-size:12px;<?= $p === $page ? 'background:var(--green-primary);color:#fff' : '' ?>"><?= $p ?></a>
         <?php endfor; ?>
+        <?php if ($page < $pages): ?><a href="?<?= http_build_query(array_merge($_GET, ['page'=>$page+1])) ?>" class="btn secondary" style="padding:4px 10px;font-size:12px">→</a><?php endif; ?>
     </div>
     <?php endif; ?>
 </div>

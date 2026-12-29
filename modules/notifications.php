@@ -55,12 +55,29 @@ if ($filter === 'unread') {
     $filterParams[':priority'] = $filter;
 }
 
+$page = max(1, (int)($_GET['page'] ?? 1));
+$perPage = 25;
+$countStmt = db()->prepare("SELECT COUNT(*) FROM notifications n WHERE {$scopeClause}{$filterClause}");
+$countStmt->execute(array_merge($scopeParams, $filterParams));
+$totalNotifs = (int)$countStmt->fetchColumn();
+$pages = max(1, (int)ceil($totalNotifs / $perPage));
+$page = min($page, $pages);
+$offset = ($page - 1) * $perPage;
 $sql = "SELECT n.*, (SELECT 1 FROM notification_reads nr WHERE nr.notification_id = n.id AND nr.user_id = :read_user_id LIMIT 1) AS is_read
-        FROM notifications n WHERE {$scopeClause}{$filterClause} ORDER BY n.created_at DESC LIMIT 100";
+        FROM notifications n WHERE {$scopeClause}{$filterClause} ORDER BY n.created_at DESC, n.id DESC LIMIT {$perPage} OFFSET {$offset}";
 $params = array_merge($scopeParams, $filterParams, [':read_user_id' => $userId]);
 $stmt = db()->prepare($sql);
 $stmt->execute($params);
 $notifications = $stmt->fetchAll();
+// Collapse exact duplicates (same module+message+link, e.g. repeated
+// generic leave notices) into one row with a count, newest kept.
+$deduped = [];
+foreach ($notifications as $n) {
+    $key = md5($n['module'] . '|' . $n['message'] . '|' . ($n['link_url'] ?? ''));
+    if (isset($deduped[$key])) { $deduped[$key]['dup_count']++; }
+    else { $n['dup_count'] = 1; $deduped[$key] = $n; }
+}
+$notifications = array_values($deduped);
 
 // Per-user unread count (not global is_read)
 $unreadSql = "SELECT COUNT(*) FROM notifications n
@@ -122,7 +139,7 @@ $unreadCount = (int) $cntStmt->fetchColumn();
                     </span>
                 </td>
                 <td><strong><?= h(ucwords(str_replace('_', ' ', $n['module']))) ?></strong></td>
-                <td style="font-size:12px"><?= h($n['message']) ?></td>
+                <td style="font-size:12px"><?= h($n['message']) ?><?php if (($n['dup_count'] ?? 1) > 1): ?> <span class="badge dry">×<?= (int)$n['dup_count'] ?></span><?php endif; ?></td>
                 <td style="font-size:12px;white-space:nowrap">
                     <div><?= eth_datetime($n['created_at']) ?></div>
                     <small class="text-muted" style="font-size:10px"><?= h($n['created_at']) ?></small>
@@ -151,6 +168,13 @@ $unreadCount = (int) $cntStmt->fetchColumn();
         <?php endif; ?>
         </tbody>
     </table>
+    <?php if ($pages > 1): ?>
+    <div style="display:flex;gap:6px;margin-top:14px;flex-wrap:wrap;align-items:center">
+        <span class="text-muted" style="font-size:12px"><?= $totalNotifs ?> · <?= current_locale() === 'am' ? 'ገጽ' : 'Page' ?> <?= $page ?>/<?= $pages ?></span>
+        <?php if ($page > 1): ?><a class="btn secondary" style="padding:4px 10px;font-size:12px" href="?filter=<?= h($filter) ?>&page=<?= $page - 1 ?>">←</a><?php endif; ?>
+        <?php if ($page < $pages): ?><a class="btn secondary" style="padding:4px 10px;font-size:12px" href="?filter=<?= h($filter) ?>&page=<?= $page + 1 ?>">→</a><?php endif; ?>
+    </div>
+    <?php endif; ?>
 </div>
 
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

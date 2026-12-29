@@ -112,10 +112,8 @@ function an_preset_range(string $preset, DateTimeImmutable $now): array
             return ['from' => AN_LIFETIME_START, 'to' => $today];
         case 'current_month':
         default:
-            if (function_exists('is_ethiopian_mode') && is_ethiopian_mode()) {
-                $mRange = EthiopianDate::ethMonthRange($ey, $em);
-                return ['from' => $mRange['from'], 'to' => $mRange['to']];
-            }
+            // Month-to-date, never month-end: the default must not be a
+            // future date (that warned "future date reduced" every load).
             return ['from' => an_eth_to_iso($ey, $em, 1), 'to' => $today];
     }
 }

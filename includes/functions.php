@@ -5880,6 +5880,7 @@ function notify_role(string $roleSlug, string $title, string $message, string $u
  */
 function log_activity(string $module, string $action, string $tableName, int $recordId = 0, string $details = '', ?int $actorId = null): void
 {
+    if ($module === 'employee') $module = 'employees'; // one name only
     try {
         $cu = (function_exists('current_user') ? current_user() : null);
         $userId = $actorId ?? (int)($cu['id'] ?? $_SESSION['user_id'] ?? 0);

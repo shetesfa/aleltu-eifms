@@ -38,7 +38,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newId = leave_request_create((int)$_POST['employee_id'], $_POST['start_date'], $_POST['end_date'], $_POST['reason'] ?? '', $_POST['leave_type'] ?? 'annual');
             log_activity('employees', 'create', 'leave_requests', $newId, "Leave {$_POST['start_date']} to {$_POST['end_date']}");
             // Notify HR
-            notify_role('hr_officer', 'New Leave Request', 'A new leave request has been submitted and requires approval.', BASE_URL . '/modules/employees/leave.php');
+            $empStmt = db()->prepare("SELECT full_name, employee_number FROM employees WHERE id = ?");
+            $empStmt->execute([(int)$_POST['employee_id']]);
+            $empRow = $empStmt->fetch() ?: [];
+            notify_role('hr_officer', 'New Leave Request',
+                ($empRow['full_name'] ?? 'Employee') . ' (' . ($empRow['employee_number'] ?? '') . ') '
+                . $_POST['start_date'] . ' to ' . $_POST['end_date'] . ' (#' . $newId . ') requires approval.',
+                BASE_URL . '/modules/employees/leave.php');
             flash(current_locale() === 'am' ? '✓ የፈቃድ ጥያቄው በተሳካ ሁኔታ ቀርቧል!' : 'Leave requested.');
         }
         header('Location: ' . BASE_URL . '/modules/employees/leave.php');
