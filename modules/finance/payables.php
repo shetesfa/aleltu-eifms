@@ -133,7 +133,7 @@ $pos = db()->query(
     <div class="kpi card" style="border-left:5px solid #c62828;flex:1;min-width:240px">
         <div class="label" style="color:#c62828;font-size:13px">🔴 <?= current_locale() === 'am' ? 'ጠቅላላ ለአቅራቢዎች የሚፈለግ ዕዳ' : 'Total Outstanding to Suppliers' ?></div>
         <div class="value" style="color:#c62828;font-size:24px;font-weight:800;margin-top:4px">
-            <?= number_format($data['total_payable'], 2) ?> ETB
+            <?= number_format($data['total_payable'], 2) ?> ETB</div><div style="font-size:12px">Suppliers <?= number_format($data['supplier_payable'] ?? 0,2) ?> + Draft payroll net <?= number_format($data['payroll_net_due'] ?? 0,2) ?> + Employer pension <?= number_format($data['payroll_employer_pension_due'] ?? 0,2)
         </div>
     </div>
     <div class="kpi card" style="border-left:5px solid #0288d1;flex:1;min-width:240px">

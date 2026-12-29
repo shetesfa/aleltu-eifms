@@ -110,6 +110,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             log_activity('finance', 'create', 'fin_bank_accounts', $bankId, "Deducted bank service fee of {$feeAmount} ETB from {$bank['bank_name']} ({$bank['account_number']})");
             flash(current_locale() === 'am' ? "✓ የባንክ አገልግሎት ክፍያ {$feeAmount} ብር በተሳካ ሁኔታ ከባንኩ ቀሪ ላይ ተቀንሷል!" : "Bank fee deducted successfully.");
+        } elseif (isset($_POST['set_opening_balance'])) {
+            $bankId = (int)$_POST['bank_account_id'];
+            $openBal = (float)$_POST['opening_balance'];
+            if ($bankId <= 0 || $openBal < 0) throw new InvalidArgumentException('Select account and opening balance >= 0.');
+            $old = db()->prepare("SELECT opening_balance, bank_name FROM fin_bank_accounts WHERE id = ?");
+            $old->execute([$bankId]); $row = $old->fetch();
+            if (!$row) throw new RuntimeException('Bank account not found.');
+            db()->prepare("UPDATE fin_bank_accounts SET opening_balance = ? WHERE id = ?")->execute([$openBal, $bankId]);
+            log_activity('finance', 'update', 'fin_bank_accounts', $bankId,
+                "Opening balance {$row['bank_name']}: {$row['opening_balance']} -> {$openBal} ETB");
+            flash('✓ መነሻ ቀሪ ሂሳብ ተመዝግቧል (Opening balance saved).');
         }
         header('Location: ' . BASE_URL . '/modules/finance/bank_accounts.php');
         exit;

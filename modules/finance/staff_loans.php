@@ -44,6 +44,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException(current_locale() === 'am' ? 'ለተሰናበተ ወይም ንቁ ላልሆነ ሰራተኛ ብድር መስጠት አይቻልም።' : 'Cannot issue a loan to an inactive or terminated employee.');
             }
 
+            // Self-approval: cannot issue a loan to your own employee record
+            // (super_admin override with reason, audit-logged).
+            $empUser = db()->prepare("SELECT user_id FROM employees WHERE id = ?");
+            $empUser->execute([$empId]);
+            if ((int)$empUser->fetchColumn() === (int)$currentUser['id']) {
+                finance_assert_not_self_approve((int)$currentUser['id'], 'staff loan to self', trim($_POST['override_reason'] ?? '') ?: null);
+            }
             $payMethod = 'cash';
             if ($bankAccId) {
                 $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
@@ -304,6 +311,7 @@ foreach ($allLoans as $al) {
                 <textarea name="reason" rows="2" placeholder="የብድሩ ምክንያት..." style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)"></textarea>
             </div>
 
+            <input type="text" name="override_reason" placeholder="Super-admin self-approve override reason (only if approving own)" style="width:100%;padding:8px;margin-bottom:8px">
             <button type="submit" name="issue_loan" class="btn primary" style="width:100%;padding:10px;font-size:14px;font-weight:700;background:#0d47a1;border-color:#0d47a1">
                 💾 ብድሩን መዝግብ እና ገንዘቡን አውጣ
             </button>
