@@ -42,6 +42,7 @@ $stmt->execute($params);
 $employees = $stmt->fetchAll();
 
 $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fetchAll();
+$dirCounts = db()->query("SELECT SUM(status IN ('active','on_leave')) AS active_cnt, SUM(status='terminated') AS terminated_cnt, COUNT(*) AS total_cnt FROM employees")->fetch();
 ?>
 
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
@@ -56,6 +57,13 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
         <a href="<?= BASE_URL ?>/modules/employees/tasks.php" class="btn secondary">📋 <?= h(t('nav.tasks', 'Tasks')) ?></a>
     </div>
 </div>
+
+<p class="text-muted" style="margin:0 0 12px">
+    <?= current_locale() === 'am' ? 'ንቁ ሰራተኞች' : 'Active staff' ?>: <strong><?= (int)($dirCounts['active_cnt'] ?? 0) ?></strong>
+    &bull; <?= current_locale() === 'am' ? 'የተሰናበቱ' : 'Terminated' ?>: <strong><?= (int)($dirCounts['terminated_cnt'] ?? 0) ?></strong>
+    &bull; <?= current_locale() === 'am' ? 'ጠቅላላ መዝገቦች' : 'Total records' ?>: <strong><?= (int)($dirCounts['total_cnt'] ?? 0) ?></strong>
+    &bull; <?= current_locale() === 'am' ? 'በዝርዝሩ የሚታዩ' : 'Shown below' ?>: <strong><?= count($employees) ?></strong>
+</p>
 
 <!-- Search & Filter Card -->
 <div class="card" style="margin-bottom:20px;padding:14px 18px">

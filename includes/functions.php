@@ -943,6 +943,9 @@ function employee_register(array $data): int
     }
 
     $deptId = !empty($data['department_id']) ? (int)$data['department_id'] : null;
+    if ($deptId === null) {
+        throw new InvalidArgumentException($am ? 'የሰራተኛው መምሪያ (ዲፓርትመንት) የግዴታ ነው።' : 'Employee department is required.');
+    }
     if ($deptId !== null) {
         $deptChk = db()->prepare("SELECT id FROM departments WHERE id = ? LIMIT 1");
         $deptChk->execute([$deptId]);
@@ -2516,7 +2519,21 @@ function payroll_generate_draft_slips(int $runId): void
 {
     $run = db()->query("SELECT * FROM fin_payroll_runs WHERE id = " . (int) $runId)->fetch();
     if (!$run) return;
-    foreach (payroll_eligible_employees($run['period_start'], $run['period_end']) as $emp) {
+    $eligible = payroll_eligible_employees($run['period_start'], $run['period_end']);
+    // Remove provisional slips of employees no longer payable (e.g.
+    // terminated before this period) so a recalculated draft never keeps
+    // paying a terminated employee in full. Finalized runs untouched.
+    if (($run['status'] ?? 'draft') === 'draft') {
+        $ids = array_map(fn($e) => (int)$e['id'], $eligible);
+        if ($ids === []) {
+            db()->prepare("DELETE FROM fin_payslips WHERE payroll_run_id = ?")->execute([$runId]);
+        } else {
+            $ph = implode(',', array_fill(0, count($ids), '?'));
+            db()->prepare("DELETE FROM fin_payslips WHERE payroll_run_id = ? AND employee_id NOT IN ({$ph})")
+                ->execute(array_merge([$runId], $ids));
+        }
+    }
+    foreach ($eligible as $emp) {
         $v = payroll_build_slip_values($run, $emp, $runId);
         if ($v['existing_slip_id']) continue; // slip already exists (e.g. bonus added)
         $loanCol = payroll_has_loan_deduction_column() ? ', loan_deduction' : '';

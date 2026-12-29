@@ -1,7 +1,10 @@
 <?php
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
-require_role(['super_admin', 'general_manager', 'finance_officer']);
+require_role(['super_admin', 'general_manager', 'finance_officer', 'hr_officer']);
+// HR prepares payroll (create/recalculate/bonus); finance executes money:
+// finalize, record payment and pension/tax settings stay finance/GM/admin.
+$canExecutePayroll = has_role(['super_admin', 'general_manager', 'finance_officer']);
 
 $curEthYearNum  = eth_current_year();
 $curEthMonthNum = eth_current_month();
@@ -15,10 +18,10 @@ $ethMonths = [
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
     try {
-        if (isset($_POST['finalize_run'])) {
+        if (isset($_POST['finalize_run']) && $canExecutePayroll) {
             payroll_finalize((int) $_POST['finalize_run']);
             flash(current_locale() === 'am' ? '✓ የደመወዝ ክፍያ ዙሩ በሰራተኞች የመገኘት መዝገብ መሠረት ጸድቋል!' : 'Payroll finalized successfully.');
-        } elseif (isset($_POST['record_payment'])) {
+        } elseif (isset($_POST['record_payment']) && $canExecutePayroll) {
             $payslipId = (int)$_POST['payslip_id'];
             $amount    = (float)$_POST['amount_paid'];
             $bankAccId = (int)($_POST['bank_account_id'] ?? 0);
@@ -96,7 +99,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             payroll_run_create($startDate, $endDate);
             flash(current_locale() === 'am' ? "✓ አዲስ የደመወዝ ክፍያ ዙር ከ " . eth_date($startDate) . " እስከ " . eth_date($endDate) . " ተፈጥሯል!" : "Custom payroll run created.");
-        } elseif (isset($_POST['save_pension_settings'])) {
+        } elseif (isset($_POST['save_pension_settings']) && $canExecutePayroll) {
             require_role(['super_admin', 'general_manager']);
             $empRate = (float)$_POST['pension_employee_rate'];
             $emprRate = (float)$_POST['pension_employer_rate'];
@@ -104,7 +107,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             setting_set('pension_employee_rate', (string)$empRate);
             setting_set('pension_employer_rate', (string)$emprRate);
             flash(current_locale() === 'am' ? '✓ የጡረታ መዋጮ ተመን ቅንብሮች በተሳካ ሁኔታ ተሻሽለዋል!' : 'Pension settings saved.');
-        } elseif (isset($_POST['save_tax_brackets'])) {
+        } elseif (isset($_POST['save_tax_brackets']) && $canExecutePayroll) {
             require_role(['super_admin', 'general_manager']);
             $rawBrackets = $_POST['brackets'] ?? [];
             if (!is_array($rawBrackets) || empty($rawBrackets)) {
