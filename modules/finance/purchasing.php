@@ -39,7 +39,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 : 'Finance cannot receive goods; the warehouse keeper receives them in Warehouse > Purchasing.');
         } elseif (isset($_POST['pay_po'])) {
             $bankAccId = !empty($_POST['bank_account_id']) ? (int)$_POST['bank_account_id'] : null;
-            po_record_payment((int) $_POST['pay_po'], (float) $_POST['payment_amount'], $_POST['payment_method'], $_POST['payment_notes'] ?? null, $bankAccId);
+            po_record_payment((int) $_POST['pay_po'], (float) $_POST['payment_amount'], $_POST['payment_method'], $_POST['payment_notes'] ?? null, $bankAccId, trim($_POST['cheque_number'] ?? '') ?: null);
             flash('Payment recorded successfully.');
         } else {
             purchase_request_create($_POST);
@@ -185,7 +185,7 @@ $prevPriceStmt = db()->prepare("SELECT COALESCE(MAX(unit_price), 0) FROM fin_pur
         </thead>
         <tbody>
             <?php foreach ($orders as $o):
-                $remaining = (float) $o['total_amount'] - (float) $o['amount_paid'];
+                $remaining = po_payable_remaining($o); // capped at received qty x unit price
                 // Legacy rows can have an empty status (created before the
                 // status enum existed): treat them as pending approval so
                 // they show a status and an action instead of blank cells
@@ -277,9 +277,16 @@ $prevPriceStmt = db()->prepare("SELECT COALESCE(MAX(unit_price), 0) FROM fin_pur
                                     <option value="cash"><?= current_locale() === 'am' ? 'ጥሬ ገንዘብ' : 'Cash' ?></option>
                                     <option value="check"><?= current_locale() === 'am' ? 'ቼክ' : 'Cheque' ?></option>
                                 </select>
+                                <select name="bank_account_id" style="width:110px;padding:3px 4px;font-size:12px" title="Bank account (required for cheque)">
+                                    <option value=""><?= current_locale() === 'am' ? 'ባንክ ይምረጡ' : 'Bank account' ?></option>
+                                    <?php foreach (db()->query("SELECT id, bank_name, account_number FROM fin_bank_accounts WHERE account_type='bank' ORDER BY id")->fetchAll() as $ba): ?>
+                                    <option value="<?= (int)$ba['id'] ?>"><?= h($ba['bank_name']) ?> <?= h($ba['account_number']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <input type="text" name="cheque_number" placeholder="<?= current_locale() === 'am' ? 'የቼክ ቁጥር' : 'Cheque #' ?>" style="width:85px;padding:3px 6px;font-size:12px">
                                 <button class="btn secondary" type="submit" style="padding:3px 8px;font-size:11px">💳 <?= current_locale() === 'am' ? 'ክፈል' : 'Pay' ?></button>
                             </form>
-                            <span class="text-muted" style="font-size:11px"><?= current_locale() === 'am' ? 'ያልተከፈለ' : 'Unpaid' ?>: <?= number_format($remaining, 2) ?> <?= h(t('common.etb', 'ETB')) ?></span>
+                            <span class="text-muted" style="font-size:11px"><?= current_locale() === 'am' ? 'የሚከፈል (ከተረከበው)' : 'Payable (received)' ?>: <?= number_format($remaining, 2) ?> <?= h(t('common.etb', 'ETB')) ?><?php if (isset($o['received_quantity'])): ?> · <?= current_locale() === 'am' ? 'ተረክቧል' : 'Received' ?> <?= number_format((float)$o['received_quantity'], 2) ?>/<?= number_format((float)$o['quantity'], 2) ?> <?= h($o['unit']) ?><?php endif; ?></span>
                         <?php endif; ?>
                     </td>
                 </tr>

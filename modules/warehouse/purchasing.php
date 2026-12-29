@@ -44,7 +44,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$po) {
                 throw new RuntimeException('Purchase order not found.');
             }
-            purchase_order_receive($poId, resolve_warehouse_for_item((int) $po['stock_item_id']));
+            $recvQty = isset($_POST['received_quantity']) && $_POST['received_quantity'] !== '' ? (float)$_POST['received_quantity'] : null;
+            purchase_order_receive($poId, resolve_warehouse_for_item((int) $po['stock_item_id']), $recvQty);
             flash(current_locale() === 'am' ? '✓ ዕቃው በትክክል ተረክቦ ወደ መጋዘን ክምችት ገብቷል!' : 'Goods physically received and stock updated.');
         }
         header('Location: ' . BASE_URL . '/modules/warehouse/purchasing.php');
@@ -68,13 +69,22 @@ $stockItems = db()->query(
 )->fetchAll();
 
 // Approved POs awaiting physical receipt by the warehouse keeper.
-$receivablePOs = db()->query(
-    "SELECT po.id, po.supplier_name, po.quantity, po.unit_price, po.total_amount, po.status, i.name AS item_name, i.unit
-     FROM fin_purchase_orders po
-     JOIN wh_stock_items i ON i.id = po.stock_item_id
-     WHERE po.status IN ('approved', 'sent', 'pending_receipt')
-     ORDER BY po.id ASC"
-)->fetchAll();
+try {
+    $receivablePOs = db()->query(
+        "SELECT po.id, po.supplier_name, po.quantity, po.received_quantity, po.unit_price, po.total_amount, po.status, i.name AS item_name, i.unit
+         FROM fin_purchase_orders po
+         JOIN wh_stock_items i ON i.id = po.stock_item_id
+         WHERE po.status IN ('approved', 'sent', 'pending_receipt')
+            OR (po.status = 'received' AND COALESCE(po.received_quantity,0) < po.quantity)
+         ORDER BY po.id ASC"
+    )->fetchAll();
+} catch (Throwable $e) { // pre-sql/032
+    $receivablePOs = db()->query(
+        "SELECT po.id, po.supplier_name, po.quantity, 0 AS received_quantity, po.unit_price, po.total_amount, po.status, i.name AS item_name, i.unit
+         FROM fin_purchase_orders po JOIN wh_stock_items i ON i.id = po.stock_item_id
+         WHERE po.status IN ('approved', 'sent', 'pending_receipt') ORDER BY po.id ASC"
+    )->fetchAll();
+}
 
 // Fetch direct purchase requests
 $requests = db()->query(
@@ -244,11 +254,12 @@ foreach ($stockItems as $si) {
                 <td>#<?= (int)$po['id'] ?></td>
                 <td><?= h($po['supplier_name']) ?></td>
                 <td><strong><?= h($po['item_name']) ?></strong></td>
-                <td><?= number_format((float)$po['quantity'], 2) ?> <?= h($po['unit']) ?></td>
+                <td><?= number_format((float)$po['quantity'], 2) ?> <?= h($po['unit']) ?><?php if ((float)($po['received_quantity'] ?? 0) > 0): ?><br><small class="text-muted"><?= current_locale() === 'am' ? 'ተረክቧል' : 'Received' ?> <?= number_format((float)$po['received_quantity'], 2) ?> · <?= current_locale() === 'am' ? 'ቀሪ' : 'Remaining' ?> <?= number_format((float)$po['quantity'] - (float)$po['received_quantity'], 2) ?></small><?php endif; ?></td>
                 <td>
                     <?php if (has_role(['warehouse_keeper', 'general_manager', 'super_admin'])): ?>
                     <form method="post" onsubmit="return confirm('<?= current_locale() === 'am' ? 'ዕቃው በአካል ደርሶ መረከብዎን ያረጋግጣሉ?' : 'Confirm the goods physically arrived and you received them?' ?>')"><?= csrf_field() ?>
                         <input type="hidden" name="receive_po" value="<?= (int)$po['id'] ?>">
+                        <input type="number" step="0.01" min="0.01" max="<?= max(0, (float)$po['quantity'] - (float)($po['received_quantity'] ?? 0)) ?>" name="received_quantity" value="<?= max(0, (float)$po['quantity'] - (float)($po['received_quantity'] ?? 0)) ?>" title="<?= current_locale() === 'am' ? 'አሁን የተረከበ መጠን (ከፊል ይቻላል)' : 'Qty received now (partial allowed)' ?>" style="width:85px;padding:3px 6px;font-size:12px">
                         <button class="btn" type="submit" style="padding:4px 12px;font-size:12px;background:#2e7d32;border-color:#2e7d32">✓ <?= current_locale() === 'am' ? 'ተረክቤያለሁ' : 'Receive Goods' ?></button>
                     </form>
                     <?php else: ?>

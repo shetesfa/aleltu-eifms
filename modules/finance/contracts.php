@@ -56,7 +56,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የኮንትራት መለያ እና የክፍያ መጠን ያስገቡ።' : 'Valid contract and positive amount required.');
             }
 
-            if ($bankId) {
+            if ($bankId && $payMethod !== 'check') {
                 $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
                 $bStmt->execute([$bankId]);
                 $bType = $bStmt->fetchColumn();
@@ -70,7 +70,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Lock contract row to prevent concurrent overpayment
             $cStmt = db()->prepare("
                 SELECT c.*, e.full_name AS employee_name, e.status AS employee_status,
-                       COALESCE((SELECT SUM(amount) FROM fin_contract_payments WHERE contract_id = c.id), 0) AS already_paid
+                       COALESCE((SELECT SUM(amount) FROM fin_contract_payments WHERE contract_id = c.id AND status = 'approved'), 0) AS already_paid
                 FROM fin_employee_contracts c
                 JOIN employees e ON e.id = c.employee_id
                 WHERE c.id = ? FOR UPDATE
@@ -115,6 +115,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $bankId
             );
 
+            if ($payMethod === 'check') {
+                $chequeNo = trim($_POST['cheque_number'] ?? '');
+                if ($chequeNo === '' || !$bankId) throw new InvalidArgumentException('Cheque contract payment needs cheque number and bank account.');
+                $txQ = db()->prepare("SELECT id FROM fin_transactions WHERE source_table='fin_contract_payments' AND source_id=? ORDER BY id DESC LIMIT 1");
+                $txQ->execute([$payId]);
+                cheque_create_linked('issued', $chequeNo, $bankId, $contract['employee_name'], $payAmount,
+                    'fin_contract_payments', $payId, (int)$txQ->fetchColumn(), 'general_overhead', "Contract #{$contractId} payment");
+            }
+
             // Also log into fin_expenses for consistent expense reporting
             $expDesc = "የኮንትራት ክፍያ ለ{$contract['employee_name']} - {$contract['contract_title']}";
             db()->prepare("
@@ -135,7 +144,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (isset($_POST['close_contract'])) {
             $cId = (int)$_POST['contract_id'];
             $cStmt = db()->prepare(
-                "SELECT c.*, COALESCE((SELECT SUM(amount) FROM fin_contract_payments WHERE contract_id = c.id), 0) AS already_paid
+                "SELECT c.*, COALESCE((SELECT SUM(amount) FROM fin_contract_payments WHERE contract_id = c.id AND status = 'approved'), 0) AS already_paid
                  FROM fin_employee_contracts c WHERE c.id = ?"
             );
             $cStmt->execute([$cId]);

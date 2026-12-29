@@ -231,6 +231,9 @@ $bouncedCnt         = (int)($kpis['bounced_count'] ?? 0);
 <div class="card" style="box-shadow:0 2px 8px rgba(0,0,0,0.06);padding:18px">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
         <h3 style="margin:0">📋 <?= current_locale() === 'am' ? 'የቼኮች ዝርዝር መዝገብ' : 'Cheques Register' ?> (<?= count($cheques) ?>)</h3>
+        <div style="font-size:12px;color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:8px;font-weight:600">
+            ⚠️ <?= current_locale() === 'am' ? 'በ PO ክፍያ / ወጪ / ሽያጭ ላይ በቼክ ከከፈልክ ቼኩ እዚህ ራሱ ይፈጠራል፤ እንደገና እዚህ አትመዝገብ (ገንዘብ ሁለት ጊዜ ይቆጠራል)። የተገናኘ ቼክ ሲጸድቅ ገንዘብ እንደገና አይቀነስም/አይጨመርም።' : 'Cheque paid via PO/expense/sale is auto-created here — do not record it again (double money). Clearing a linked cheque moves no money again.' ?>
+        </div>
     </div>
 
     <?php if (empty($cheques)): ?>
@@ -281,6 +284,7 @@ $bouncedCnt         = (int)($kpis['bounced_count'] ?? 0);
                         <tr style="border-bottom:1px solid var(--border)">
                             <td style="padding:10px">
                                 <strong style="font-size:13.5px;color:var(--text)">#<?= h($c['cheque_number']) ?></strong>
+                                <?php if (!empty($c['linked_source_table'])): ?><span class="badge" style="background:#e3f2fd;color:#1565c0;font-size:10px" title="<?= h($c['linked_source_table']) ?> #<?= (int)$c['linked_source_id'] ?>">🔗 <?= current_locale() === 'am' ? 'የተገናኘ (አንድ ጊዜ)' : 'Linked (booked once)' ?></span><?php endif; ?>
                                 <?php if (!empty($c['notes'])): ?>
                                     <div style="font-size:11px;color:var(--text-muted);margin-top:2px"><?= h($c['notes']) ?></div>
                                 <?php endif; ?>
