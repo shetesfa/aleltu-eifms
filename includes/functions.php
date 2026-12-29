@@ -1761,7 +1761,8 @@ function finance_payables_summary(): array
         $payrollDue = $payrollNet + $payrollPension + $payrollStatutory;
     } catch (Throwable $e) { /* payroll tables not migrated yet */ }
     $bankDebtDue = 0.0;
-    try { $bankDebtDue = (float)db()->query("SELECT COALESCE(SUM(remaining_amount),0) FROM fin_bank_debts WHERE status='active'")->fetchColumn(); } catch (Throwable $e) {}
+    try { $bankDebtDue = (float)db()->query("SELECT COALESCE(SUM(remaining_amount + unpaid_interest + remaining_amount * interest_rate/100 * GREATEST(DATEDIFF(CURDATE(), COALESCE(last_interest_date, disbursement_date, CURDATE())),0)/365),0) FROM fin_bank_debts WHERE status='active'")->fetchColumn(); }
+    catch (Throwable $e) { try { $bankDebtDue = (float)db()->query("SELECT COALESCE(SUM(remaining_amount),0) FROM fin_bank_debts WHERE status='active'")->fetchColumn(); } catch (Throwable $e2) {} }
     return ['total_payable' => $total + $payrollDue + $bankDebtDue, 'supplier_payable' => $total,
             'payroll_net_due' => $payrollNet, 'payroll_employer_pension_due' => $payrollPension, 'payroll_statutory_due' => $payrollStatutory,
             'bank_debt_due' => $bankDebtDue, 'by_supplier' => $bySupplier];

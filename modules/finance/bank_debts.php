@@ -4,6 +4,14 @@ require_once __DIR__ . '/../../includes/auth.php';
 require_role(['general_manager', 'finance_officer', 'super_admin']);
 
 $currentUser = current_user();
+// Simple interest, actual/365: remaining principal * annual rate% * days/365.
+// Example: 10,000 at 10% for 30 days = 82.19 ETB.
+function bank_accrued_interest(float $remaining, float $ratePct, ?string $from, string $to, float $unpaid = 0): array {
+    $days = 0;
+    if ($from) { $days = max(0, (int)((strtotime($to) - strtotime($from)) / 86400)); }
+    $accrued = round($unpaid + $remaining * ($ratePct / 100) * $days / 365, 2);
+    return [$accrued, $days];
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_verify();
@@ -72,6 +80,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($principalPaid < 0 || $interestPaid < 0 || ($principalPaid + $interestPaid) <= 0) throw new InvalidArgumentException('Enter principal and/or interest greater than zero.');
             if ($principalPaid > $remaining + 0.005) throw new InvalidArgumentException("Principal {$principalPaid} exceeds remaining {$remaining} ETB.");
             $principalPaid = min($principalPaid, $remaining);
+            if (strtotime($payDate) > strtotime(date('Y-m-d'))) throw new InvalidArgumentException('Payment date cannot be in the future.');
+            $interestFrom = $debt['last_interest_date'] ?? $debt['disbursement_date'] ?? null;
+            [$accruedInterest, $interestDays] = bank_accrued_interest($remaining, (float)$debt['interest_rate'], $interestFrom, $payDate, (float)($debt['unpaid_interest'] ?? 0));
+            $unpaidInterest = round(max(0, $accruedInterest - $interestPaid), 2);
             $settleAmount = round($principalPaid + $interestPaid, 2);
             $newRemaining = round($remaining - $principalPaid, 2);
             $payMethod = 'bank';
@@ -86,10 +98,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newStatus = $newRemaining <= 0.005 ? 'paid' : 'active';
             $update = db()->prepare("
                 UPDATE fin_bank_debts
-                SET status = ?, remaining_amount = ?, bank_account_id = ?, paid_at = IF(?='paid', NOW(), paid_at), paid_by = ?
+                SET status = ?, remaining_amount = ?, bank_account_id = ?, unpaid_interest = ?, last_interest_date = ?, paid_at = IF(?='paid', NOW(), paid_at), paid_by = ?
                 WHERE id = ? AND status = 'active' AND remaining_amount = ?
             ");
-            $update->execute([$newStatus, $newRemaining, $bankAccId, $newStatus, $currentUser['id'], $debtId, $remaining]);
+            $update->execute([$newStatus, $newRemaining, $bankAccId, $unpaidInterest, $payDate, $newStatus, $currentUser['id'], $debtId, $remaining]);
             if ($update->rowCount() !== 1) {
                 throw new RuntimeException(current_locale() === 'am' ? 'ይህ የባንክ ዕዳ ቀድሞ ተከፍሏል።' : 'Bank debt was already settled.');
             }
@@ -130,7 +142,7 @@ $bankAccounts = db()->query("SELECT id, bank_name, account_type, account_number 
 $activeTab = $_GET['tab'] ?? 'active';
 
 $debtsStmt = db()->query("
-    SELECT d.*, (SELECT COALESCE(SUM(amount),0) FROM fin_bank_debt_payments p WHERE p.debt_id=d.id) AS paid_total, (SELECT COALESCE(SUM(interest_amount),0) FROM fin_bank_debt_payments p WHERE p.debt_id=d.id) AS interest_paid, 
+    SELECT d.*, (SELECT COALESCE(SUM(amount),0) FROM fin_bank_debt_payments p WHERE p.debt_id=d.id) AS paid_total, (SELECT COALESCE(SUM(interest_amount),0) FROM fin_bank_debt_payments p WHERE p.debt_id=d.id) AS interest_paid, (SELECT MAX(payment_date) FROM fin_bank_debt_payments p WHERE p.debt_id=d.id) AS last_payment_date,
            b.bank_name AS payment_bank_name,
            u.name AS paid_by_name
     FROM fin_bank_debts d
@@ -276,7 +288,7 @@ foreach ($allDebts as $d) {
             </div>
 
             <div class="form-group" style="margin-bottom:12px">
-                <label style="font-size:12.5px;font-weight:700">📈 የወለድ መጠን (% Interest Rate)</label>
+                <label style="font-size:12.5px;font-weight:700">📈 የዓመት የወለድ መጠን (Annual Interest Rate %)</label>
                 <input type="number" step="0.01" min="0" name="interest_rate" value="0.00" style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)">
             </div>
 
@@ -337,7 +349,7 @@ foreach ($allDebts as $d) {
                     </tr>
                 </thead>
                 <tbody>
-                    <?php foreach ($displayList as $d): 
+                    <?php foreach ($displayList as $d):
                         $isPaid = ($d['status'] === 'paid');
                         $diffDays = (int)((strtotime($d['due_date']) - strtotime($today)) / 86400);
                     ?>
@@ -408,8 +420,10 @@ foreach ($allDebts as $d) {
                                                 </select>
                                                 <div style="font-size:12px;font-weight:700">Principal ETB (remaining <?= number_format($d['remaining_amount'],2) ?>)</div>
                                                 <input type="number" step="0.01" min="0" max="<?= h($d['remaining_amount']) ?>" name="principal_amount" value="<?= h($d['remaining_amount']) ?>" style="width:100%;padding:4px;margin-bottom:6px">
-                                                <div style="font-size:12px;font-weight:700">Interest ETB</div>
-                                                <input type="number" step="0.01" min="0" name="interest_amount" value="0" style="width:100%;padding:4px;margin-bottom:6px">
+                                                <?php [$suggestedInterest, $interestDays] = bank_accrued_interest((float)$d['remaining_amount'], (float)$d['interest_rate'], $d['last_interest_date'] ?? $d['disbursement_date'] ?? null, date('Y-m-d'), (float)($d['unpaid_interest'] ?? 0)); ?>
+                                                <div style="font-size:12px;font-weight:700">Interest ETB (ወለድ)</div>
+                                                <input type="number" step="0.01" min="0" name="interest_amount" value="<?= number_format($suggestedInterest, 2, '.', '') ?>" style="width:100%;padding:4px;margin-bottom:6px">
+                                                <div style="font-size:11px;color:#555;margin-bottom:6px">Suggested: <?= number_format($d['remaining_amount'],2) ?> × <?= number_format($d['interest_rate'],2) ?>% × <?= $interestDays ?> days / 365<?= !empty($d['unpaid_interest']) ? ' + unpaid '.number_format($d['unpaid_interest'],2) : '' ?> = <strong><?= number_format($suggestedInterest,2) ?> ETB</strong> (editable; unpaid part carries forward, not double-counted)</div>
                                                 <div style="font-size:12px;font-weight:700;margin-bottom:4px">የክፍያ ቀን፦</div>
                                                 <input type="date" name="paid_date" value="<?= date('Y-m-d') ?>" style="width:100%;padding:4px;font-size:12px;margin-bottom:8px">
                                                 <label style="display:block;font-size:12px;margin-bottom:8px"><input type="checkbox" required> እርግጠኛ ነኝ፣ ክፍያው ተፈጽሟል</label>
