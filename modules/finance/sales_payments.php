@@ -61,6 +61,16 @@ require_once __DIR__ . '/../../includes/header.php';
 
 // Real Bank Accounts
 $bankAccounts = db()->query("SELECT * FROM fin_bank_accounts ORDER BY id ASC")->fetchAll();
+// Accounts printed on customer receipts: ONLY real configured bank/mobile
+// accounts. Cash safe is not a payment destination, and the seeded
+// placeholders (CBE-001 / TELEBIRR-001 / CASH-001) must never be printed
+// as if they were real numbers — edit them in Finance > Bank Accounts.
+$receiptBankAccounts = array_values(array_filter($bankAccounts, function ($b) {
+    $num = trim((string)($b['account_number'] ?? ''));
+    return ($b['account_type'] ?? '') !== 'cash'
+        && $num !== ''
+        && !preg_match('/^(CASH|CBE|TELEBIRR)-001$/i', $num);
+}));
 
 // Product items for filter (Milk, Eggs, Fish, Feed, etc.)
 $stockItems = db()->query("SELECT id, name, unit FROM wh_stock_items ORDER BY name")->fetchAll();
@@ -411,6 +421,13 @@ $payments = db()->query($paymentsQuery)->fetchAll();
 <div id="printReceiptSection" style="display:none"></div>
 
 <script>
+const RECEIPT_BANK_ACCOUNTS = <?= json_encode(array_map(fn($b) => [
+    'bank_name' => $b['bank_name'], 'account_name' => $b['account_name'],
+    'account_number' => $b['account_number'],
+], $receiptBankAccounts), JSON_UNESCAPED_UNICODE) ?>;
+function receiptEsc(v) {
+    return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function openPaymentModal(dispatchId, remaining, itemName, shopName) {
     document.getElementById('modalDispatchId').value = dispatchId;
     document.getElementById('modalShopName').innerText = shopName;
@@ -452,12 +469,11 @@ function printSingleReceipt(data) {
                 </div>
             </div>
 
+            ${RECEIPT_BANK_ACCOUNTS.length ? `
             <div style="font-size:12px;background:#f9f9f9;padding:8px;border-radius:4px;margin-bottom:14px">
                 <strong>የክፍያ መፈጸሚያ የድርጅታችን የባንክ ሂሳቦች፦</strong><br>
-                • የኢትዮጵያ ንግድ ባንክ (CBE): 1000192837465<br>
-                • ኦሮሚያ ባንክ: 1092837465001<br>
-                • ቴሌብር ነጋዴ ቁጥር: 0911002233
-            </div>
+                ${RECEIPT_BANK_ACCOUNTS.map(b => `• ${receiptEsc(b.bank_name)}: ${receiptEsc(b.account_number)}${b.account_name ? ' (' + receiptEsc(b.account_name) + ')' : ''}`).join('<br>')}
+            </div>` : ''}
 
             <div style="display:flex;justify-content:space-between;margin-top:24px;font-size:12px">
                 <div>ያዘጋጀው ፋይናንስ: ______________</div>

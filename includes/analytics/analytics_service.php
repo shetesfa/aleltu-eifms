@@ -19,7 +19,10 @@
  *  RECORDED EXPENSES    (a) approved fin_expenses vouchers (owner drawings excluded),
  *                       (b) stock consumed by the unit (wh_stock_issues valued at the
  *                           batch unit_cost; finished goods leaving for sale are NOT
- *                           an expense, purchases are NOT an expense until consumed),
+ *                           an expense, purchases are NOT an expense until consumed;
+ *                           feed-batch ingredients issued to feed_production are
+ *                           capitalised into the finished feed and expensed ONCE,
+ *                           when that feed is issued to dairy/poultry/fish),
  *                       (c) payroll cost of finalized payroll runs, by employee department
  *                           (gross = net_pay + deductions),
  *                       (d) ledger-only expense rows that have no voucher,
@@ -341,9 +344,19 @@ function an_collect(PDO $pdo, string $from, string $to): array
     foreach ($st->fetchAll() as $r) {
         $unit = an_unit_for_tag($r['dest']);
         $c = an_cents($r['val']);
-        $acc->add($r['dt'], $unit, 'exp_inputs', $c);
-        $acc->add($r['dt'], $unit, 'expenses', $c);
-        if ($r['cls'] === 'feed') {
+        // Internal feed manufacture is NOT an expense: the ingredient cost
+        // is carried in the finished feed's batch unit_cost
+        // (feed_batch_produce), so counting it here AND again when the
+        // finished feed is issued to dairy/poultry/fish double-expensed
+        // every internal kg. Memo only; the consuming unit expenses it once.
+        $isInternalFeedManufacture = ($r['dest'] === 'feed_production');
+        if ($isInternalFeedManufacture) {
+            $acc->add($r['dt'], $unit, 'memo_feed_ingredient_value', $c);
+        } else {
+            $acc->add($r['dt'], $unit, 'exp_inputs', $c);
+            $acc->add($r['dt'], $unit, 'expenses', $c);
+        }
+        if ($r['cls'] === 'feed' && !$isInternalFeedManufacture) {
             $acc->add($r['dt'], $unit, 'feed_issued_qty', (float)$r['qty']);
             $acc->add($r['dt'], $unit, 'feed_issued_value', $c);
         }
