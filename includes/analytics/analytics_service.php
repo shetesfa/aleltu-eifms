@@ -308,7 +308,7 @@ function an_collect(PDO $pdo, string $from, string $to): array
     $st = $pdo->prepare(
         "SELECT expense_date AS dt, unit_tag, withdrawal_type AS wt, SUM(amount) AS amt, COUNT(*) AS n
            FROM fin_expenses
-          WHERE status IN ('approved','paid') AND expense_date BETWEEN :f AND :t
+          WHERE status IN ('approved','paid') AND category NOT LIKE '%(Salary Advance)%' AND category NOT LIKE '%(Staff Loan)%' AND expense_date BETWEEN :f AND :t
           GROUP BY expense_date, unit_tag, withdrawal_type"
     );
     $st->execute([':f' => $from, ':t' => $to]);
@@ -462,6 +462,22 @@ function an_collect(PDO $pdo, string $from, string $to): array
         if ((int)$r['unpriced_n'] > 0) {
             an_dq($dq, 'writeoff_unpriced', 'warn', $unit, (int)$r['unpriced_n']);
         }
+    }
+
+    // D6 bank-loan interest is a real expense (principal/proceeds are not).
+    $st = $pdo->prepare(
+        "SELECT transaction_date AS dt, unit_tag, SUM(amount) AS amt
+           FROM fin_transactions
+          WHERE direction = 'outflow' AND category = 'bank_loan_interest'
+            AND transaction_date BETWEEN :f AND :t
+          GROUP BY transaction_date, unit_tag"
+    );
+    $st->execute([':f' => $from, ':t' => $to]);
+    foreach ($st->fetchAll() as $r) {
+        $c = an_cents($r['amt']);
+        $unit = an_unit_for_tag($r['unit_tag']);
+        $acc->add($r['dt'], $unit, 'exp_interest', $c);
+        $acc->add($r['dt'], $unit, 'expenses', $c);
     }
 
     /* ---------- E. PHYSICAL PRODUCTION ---------- */
@@ -652,9 +668,17 @@ function an_classify_ledger(string $direction, string $category, string $source)
         if ($source === 'dairy_cow_exit_records') {
             return ['livestock_receipts', 'receipts of cow sales'];
         }
+        if ($category === 'bank_loan_proceeds' || $source === 'fin_bank_debts') {
+            return ['bank_loan_proceeds', 'borrowed money, not income'];
+        }
+        if ($source === 'fin_staff_loan_repayments') {
+            return ['staff_loan_repayments', 'receivable collected, not income'];
+        }
         return ['unclassified_inflow', 'NOT income: unknown inflow, review'];
     }
     return match (true) {
+        $category === 'bank_loan_principal' => ['bank_loan_principal', 'balance-sheet repayment, not an expense'],
+        $category === 'bank_loan_interest' => ['bank_loan_interest', 'expense counted in profit'],
         $category === 'purchase' => ['inventory_purchases', 'not an expense until the stock is consumed'],
         $category === 'payroll_payment' => ['payroll_cash', 'cash settlement; expense counted from payslips'],
         $category === 'expense' => ['expense_payments', 'expense counted from vouchers'],

@@ -31,6 +31,7 @@ require_once __DIR__ . '/../../includes/header.php';
 
 $balances = finance_balance_by_method();
 $accounts = $balances['_accounts'] ?? [];
+$transferAccounts = array_values(array_filter($accounts, fn($a) => !empty($a['id']))); // unlinked pseudo-accounts cannot be transfer endpoints
 
 // Recent transfers
 $recentTransfers = db()->query(
@@ -79,7 +80,7 @@ $recentTransfers = db()->query(
                 <label>📤 <?= current_locale() === 'am' ? 'ገንዘብ የሚወጣበት አካውንት (From) *' : 'From Account *' ?></label>
                 <select name="from_account_id" required style="font-size:14px;padding:8px">
                     <option value="">— ይምረጡ —</option>
-                    <?php foreach ($accounts as $acc): ?>
+                    <?php foreach ($transferAccounts as $acc): ?>
                         <option value="<?= (int)$acc['id'] ?>">
                             <?= h($acc['name']) ?> (ቀሪ፡ <?= number_format($acc['balance'], 0) ?> ETB)
                         </option>
@@ -90,7 +91,7 @@ $recentTransfers = db()->query(
                 <label>📥 <?= current_locale() === 'am' ? 'ገንዘብ የሚገባበት አካውንት (To) *' : 'To Account *' ?></label>
                 <select name="to_account_id" required style="font-size:14px;padding:8px">
                     <option value="">— ይምረጡ —</option>
-                    <?php foreach ($accounts as $acc): ?>
+                    <?php foreach ($transferAccounts as $acc): ?>
                         <option value="<?= (int)$acc['id'] ?>">
                             <?= h($acc['name']) ?> (ቀሪ፡ <?= number_format($acc['balance'], 0) ?> ETB)
                         </option>

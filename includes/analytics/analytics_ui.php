@@ -253,7 +253,7 @@ function an_render_filters(array $f, string $action, array $hidden = [], bool $s
         </div>
         <?php foreach ($f['errors'] as $e): ?>
             <div class="an-note an-n-warn">
-                <?= h($e === 'invalid_date' ? an_t('bad_date') : ($e === 'range_reversed' ? an_t('reversed') : an_t('future'))) ?>
+                <?= h($e === 'invalid_date' ? an_t('bad_date') : ($e === 'range_reversed' ? an_t('reversed') : an_t('future'))) ?><?= $e === 'future_from_clamped' ? ' (' . h(an_eth_label($today ?? date('Y-m-d'))) . ')' : '' ?>
             </div>
         <?php endforeach; ?>
     </form>

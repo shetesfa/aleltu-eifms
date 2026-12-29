@@ -7,6 +7,8 @@ require_once __DIR__ . '/includes/auth.php';
 // .htaccess rule that blocked it for everyone was removed at the same
 // time — blocking it entirely was hiding the diagnostics from admins.
 require_role(['super_admin']);
+require_once __DIR__ . '/includes/header.php';
+echo '<div class="card"><h2 class="mt-0">🩺 System Check (Super Admin only)</h2>';
 
 $functions = [
     'notify_role', 'leave_decide', 'leave_request', 'attendance_mark',
@@ -64,3 +66,5 @@ try {
     $cols = db()->query("SHOW COLUMNS FROM users")->fetchAll(PDO::FETCH_COLUMN);
     echo in_array('api_token', $cols) ? "<p style='color:green'>✓ users.api_token exists</p>" : "<p style='color:red'>✗ users.api_token MISSING — migration_v5 may not have run</p>";
 } catch(Throwable $e) { echo "<p style='color:red'>" . $e->getMessage() . "</p>"; }
+echo '</div>';
+require_once __DIR__ . '/includes/footer.php';

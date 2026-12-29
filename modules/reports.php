@@ -58,7 +58,7 @@ for ($i = 5; $i >= 0; $i--) {
     }
     $monthRange = EthiopianDate::ethMonthRange($y, $m);
     $monthName = EthiopianDate::$months[$m] ?? "ወር {$m}";
-    $cashLabels[] = current_locale() === 'am' ? ($y !== $curY ? "{$monthName} '{$y}" : $monthName) : "M{$m}";
+    $cashLabels[] = $y !== $curY ? "{$monthName} '{$y}" : $monthName; // always named month (incl. ጳጉሜን 13), never M13
     
     $stmt = db()->prepare("SELECT direction, COALESCE(SUM(amount), 0) AS total 
                            FROM fin_transactions 
@@ -72,16 +72,20 @@ for ($i = 5; $i >= 0; $i--) {
 
 // ---- Warehouse stock levels by item ----
 $stockRows = db()->query(
-    "SELECT i.name, COALESCE(SUM(b.quantity_on_hand),0) AS total
+    "SELECT i.name, i.unit, COALESCE(SUM(b.quantity_on_hand),0) AS total
      FROM wh_stock_items i LEFT JOIN wh_stock_batches b ON b.stock_item_id = i.id
      GROUP BY i.id ORDER BY total DESC LIMIT 8"
 )->fetchAll();
-$stockLabels = array_map(fn ($r) => mb_strimwidth($r['name'], 0, 10, '…'), $stockRows);
+$stockLabels = array_map(fn ($r) => mb_strimwidth($r['name'], 0, 10, '…') . ' (' . $r['unit'] . ')', $stockRows);
 $stockValues = array_map(fn ($r) => round((float) $r['total'], 1), $stockRows);
 
 // ---- Top expense categories (approved, all-time) ----
 $expenseRows = db()->query(
-    "SELECT category, SUM(amount) AS total FROM fin_expenses WHERE status IN ('approved','paid') AND category NOT LIKE '%(Salary Advance)%' AND category NOT LIKE '%(Staff Loan)%' GROUP BY category ORDER BY total DESC LIMIT 6"
+    "SELECT category, SUM(amount) AS total FROM (
+        SELECT category, amount FROM fin_expenses WHERE status IN ('approved','paid') AND category NOT LIKE '%(Salary Advance)%' AND category NOT LIKE '%(Staff Loan)%'
+        UNION ALL
+        SELECT 'Bank loan interest' AS category, amount FROM fin_transactions WHERE direction='outflow' AND category='bank_loan_interest'
+     ) x GROUP BY category ORDER BY total DESC LIMIT 6"
 )->fetchAll();
 $expenseLabels = array_map(fn ($r) => mb_strimwidth($r['category'], 0, 12, '…'), $expenseRows);
 $expenseValues = array_map(fn ($r) => round((float) $r['total']), $expenseRows);

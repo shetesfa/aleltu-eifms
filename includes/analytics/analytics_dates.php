@@ -158,6 +158,9 @@ function an_parse_filters(array $get, ?DateTimeImmutable $now = null): array
         $errors[] = 'range_reversed';
         [$from, $to] = [$to, $from];
     }
+    if ($from > $today) {
+        $errors[] = 'future_from_clamped';
+    }
     if ($to > $today) {
         $errors[] = 'future_clamped';
         $to = $today;
