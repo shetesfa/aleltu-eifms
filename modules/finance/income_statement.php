@@ -45,7 +45,7 @@ $revStmt = db()->prepare(
             COALESCE(SUM(d.total_price), 0) AS total_sales
      FROM dist_dispatches d
      JOIN wh_stock_items i ON i.id = d.stock_item_id
-     WHERE d.status NOT IN ('failed', 'cancelled')
+     WHERE d.status NOT IN ('failed', 'cancelled') AND COALESCE(d.sale_channel,'direct_sale') = 'direct_sale'
        AND COALESCE(DATE(d.planned_dispatch_at), DATE(d.created_at)) BETWEEN ? AND ?
      GROUP BY i.id
      ORDER BY total_sales DESC"
@@ -68,7 +68,7 @@ $cogsStmt = db()->prepare(
             COALESCE(-SUM(m.quantity * COALESCE(m.unit_cost, 0)), 0) AS total_cost
      FROM wh_stock_movements m
      JOIN wh_stock_items i ON i.id = m.stock_item_id
-     WHERE m.reference_type = 'dist_dispatches'
+     WHERE m.reference_type = 'dist_dispatches' AND EXISTS (SELECT 1 FROM dist_dispatches dd WHERE dd.id=m.reference_id AND COALESCE(dd.sale_channel,'direct_sale')='direct_sale')
        AND ((m.movement_type = 'issue' AND m.quantity < 0)
             OR (m.movement_type = 'return' AND m.quantity > 0))
        AND DATE(m.created_at) BETWEEN ? AND ?

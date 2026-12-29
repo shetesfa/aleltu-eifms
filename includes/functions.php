@@ -3480,7 +3480,7 @@ function dispatch_original_unit_cost(int $dispatchId, int $stockItemId): float
     return ($cost === false || $cost === null) ? 0.0 : (float)$cost;
 }
 
-function dispatch_create(?int $vehicleId, ?string $driverName, string $destination, int $warehouseId, int $stockItemId, float $quantity, float $unitPrice = 0.00, ?string $saleChannel = null, ?int $shopId = null): int
+function dispatch_create(?int $vehicleId, ?string $driverName, string $destination, int $warehouseId, int $stockItemId, float $quantity, float $unitPrice = 0.00, ?string $saleChannel = null, ?int $shopId = null, ?string $idempotencyKey = null): int
 {
     if ($quantity <= 0) {
         throw new InvalidArgumentException('Dispatch quantity must be greater than zero.');
@@ -3497,6 +3497,9 @@ function dispatch_create(?int $vehicleId, ?string $driverName, string $destinati
         $ownsTx = true;
     }
     try {
+        if ($idempotencyKey) {
+            try { $ex=db()->prepare("SELECT id FROM dist_dispatches WHERE idempotency_key=?"); $ex->execute([$idempotencyKey]); $eid=$ex->fetchColumn(); if($eid){ if($ownsTx&&db()->inTransaction())db()->commit(); return (int)$eid; } } catch(Throwable) {}
+        }
         if ($vehicleId) {
             $vStmt = db()->prepare("SELECT status FROM dist_vehicles WHERE id = ? FOR UPDATE");
             $vStmt->execute([$vehicleId]);
@@ -3520,6 +3523,7 @@ function dispatch_create(?int $vehicleId, ?string $driverName, string $destinati
         // Issue stock via FIFO inside transaction with linked dispatch ID; if insufficient stock, rolls back!
         $issueResult = store_issue_stock($warehouseId, $stockItemId, $quantity, 'distribution', 'dist_dispatches', $id);
         
+        if ($idempotencyKey) { try { db()->prepare("UPDATE dist_dispatches SET idempotency_key=? WHERE id=?")->execute([$idempotencyKey,$id]); } catch(Throwable) {} }
         if (in_array($saleChannel, ['direct_sale', 'shop_transfer', 'internal_use'], true)) {
             try {
                 db()->prepare("UPDATE dist_dispatches SET sale_channel = ? WHERE id = ?")->execute([$saleChannel, $id]);
@@ -3642,7 +3646,7 @@ function dispatch_cancel(int $dispatchId, string $reason = 'Cancelled', ?int $ca
  * Strictly locked FOR UPDATE, prevents payment on cancelled/failed dispatches,
  * and caps payment to remaining balance.
  */
-function dispatch_record_payment(int $dispatchId, float $amount, string $paymentMethod = 'cash', ?string $refNo = null, ?string $notes = null, int $receivedBy = 1, ?int $bankAccountId = null): void
+function dispatch_record_payment(int $dispatchId, float $amount, string $paymentMethod = 'cash', ?string $refNo = null, ?string $notes = null, int $receivedBy = 1, ?int $bankAccountId = null, ?string $idempotencyKey = null): void
 {
     if ($amount <= 0) {
         throw new InvalidArgumentException('Payment amount must be greater than zero.');
@@ -3654,6 +3658,9 @@ function dispatch_record_payment(int $dispatchId, float $amount, string $payment
         $ownsTx = true;
     }
     try {
+        if ($idempotencyKey) {
+            try { $ex=db()->prepare("SELECT id FROM dist_dispatch_payments WHERE idempotency_key=?"); $ex->execute([$idempotencyKey]); if($ex->fetchColumn()){ if($ownsTx&&db()->inTransaction())db()->commit(); return; } } catch(Throwable) {}
+        }
         $disp = db()->prepare(
             "SELECT d.*, i.name AS item_name FROM dist_dispatches d
              JOIN wh_stock_items i ON i.id = d.stock_item_id
@@ -3690,13 +3697,14 @@ function dispatch_record_payment(int $dispatchId, float $amount, string $payment
              VALUES (?, ?, ?, ?, ?, ?, ?)"
         );
         $stmt->execute([$dispatchId, $amount, $paymentMethod, $bankAccountId ?: null, $refNo ?: null, $notes ?: null, $receivedBy]);
+        if ($idempotencyKey) { try { db()->prepare("UPDATE dist_dispatch_payments SET idempotency_key=? WHERE id=?")->execute([$idempotencyKey,(int)db()->lastInsertId()]); } catch(Throwable) {} }
 
         // Book cash/bank inflow in finance transactions
         finance_record_transaction(
             'inflow',
             $amount,
             'distribution',
-            'product_sales',
+            (($disp['sale_channel'] ?? '') === 'shop_transfer' ? 'shop_remittance' : 'product_sales'),
             date('Y-m-d'),
             "Sales revenue for Dispatch #{$dispatchId} ({$disp['item_name']})",
             'dist_dispatches',
@@ -3718,7 +3726,7 @@ function dispatch_record_payment(int $dispatchId, float $amount, string $payment
     }
 }
 
-function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): void
+function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity, string $shortfallDisposition = 'returned'): void
 {
     if ($deliveredQuantity < 0) {
         throw new InvalidArgumentException('Delivered quantity cannot be negative.');
@@ -3758,7 +3766,7 @@ function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): v
             throw new RuntimeException('This dispatch is not awaiting delivery confirmation.');
         }
 
-        if ($shortfall > 0.01) {
+        if ($shortfall > 0.01 && $shortfallDisposition === 'returned') {
             // Missing goods come back into stock at original FIFO cost.
             $origCost = dispatch_original_unit_cost($dispatchId, (int)$dispatch['stock_item_id']);
             stock_receive((int)$dispatch['warehouse_id'], (int)$dispatch['stock_item_id'], $shortfall,
@@ -3773,7 +3781,7 @@ function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): v
 
         if ($variance) {
             db()->prepare("INSERT INTO notifications (module, priority, message) VALUES ('distribution', 'high', ?)")
-                ->execute(["Delivery variance on dispatch #{$dispatchId}: {$dispatchedQty} dispatched, {$deliveredQuantity} delivered, {$shortfall} returned to stock."]);
+                ->execute(["Delivery variance on dispatch #{$dispatchId}: {$dispatchedQty} dispatched, {$deliveredQuantity} delivered, {$shortfall} " . ($shortfallDisposition === 'lost' ? 'lost/damaged (not restocked)' : 'returned to stock') . "."]);
         }
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
@@ -3785,6 +3793,30 @@ function dispatch_confirm_delivery(int $dispatchId, float $deliveredQuantity): v
         }
         throw $e;
     }
+}
+
+function dispatch_refund_overpayment(int $dispatchId, float $amount, string $paymentMethod = 'cash', ?int $bankAccountId = null, int $refundedBy = 1): void
+{
+    $amount = round($amount, 2);
+    if ($amount <= 0) throw new InvalidArgumentException('Refund amount must be greater than zero.');
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
+    try {
+        $stmt = db()->prepare("SELECT * FROM dist_dispatches WHERE id = ? FOR UPDATE");
+        $stmt->execute([$dispatchId]); $d = $stmt->fetch();
+        if (!$d) throw new RuntimeException('Dispatch not found.');
+        $overpaid = round((float)$d['amount_paid'] - (float)$d['total_price'], 2);
+        if ($overpaid <= 0 || $amount > $overpaid) throw new RuntimeException("Refund {$amount} exceeds overpayment {$overpaid} ETB.");
+        $newPaid = round((float)$d['amount_paid'] - $amount, 2);
+        $status = $newPaid >= (float)$d['total_price'] - 0.01 ? 'paid' : ($newPaid > 0 ? 'partial' : 'unpaid');
+        db()->prepare("UPDATE dist_dispatches SET amount_paid=?, payment_status=? WHERE id=?")->execute([$newPaid,$status,$dispatchId]);
+        db()->prepare("INSERT INTO dist_dispatch_payments (dispatch_id, amount, payment_method, bank_account_id, notes, received_by) VALUES (?, ?, ?, ?, 'Overpayment refund', ?)")
+            ->execute([$dispatchId, -$amount, $paymentMethod, $bankAccountId ?: null, $refundedBy]);
+        finance_record_transaction('outflow', $amount, 'distribution', 'sales_refund', date('Y-m-d'),
+            "Overpayment refund for Dispatch #{$dispatchId}", 'dist_dispatches', $dispatchId, null, $paymentMethod, $bankAccountId);
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+        log_activity('finance','create','dist_dispatch_payments',$dispatchId,"Refunded {$amount} ETB overpayment dispatch #{$dispatchId}");
+    } catch (Throwable $e) { if ($ownsTx && db()->inTransaction()) db()->rollBack(); throw $e; }
 }
 
 function dispatch_mark_failed(int $dispatchId): void

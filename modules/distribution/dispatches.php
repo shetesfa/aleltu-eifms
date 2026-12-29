@@ -78,13 +78,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             dispatch_create($vehicleId, $driverName, $destination, $warehouseId, $stockItemId, $quantity, $unitPrice,
                 $deliveryType === 'gift_protocol' ? 'internal_use' : ($deliveryType === 'shop' ? 'shop_transfer' : 'direct_sale'),
-                $shopId);
+                $shopId, $_POST['idempotency_key'] ?? null);
 
             flash(current_locale() === 'am' ? '✓ የምርት ስርጭቱና የሽያጭ ትዕዛዙ ተመዝግቧል! ምርቱ ወጪ ሆኗል። የክፍያ ሂደቱን ፋይናንስ ያጠናቅቃል።' : 'Dispatch created successfully.');
         } elseif (isset($_POST['confirm_delivery'])) {
             $dispatchId = (int) $_POST['dispatch_id'];
             $deliveredQty = (float) $_POST['delivered_quantity'];
-            dispatch_confirm_delivery($dispatchId, $deliveredQty);
+            dispatch_confirm_delivery($dispatchId, $deliveredQty, ($_POST['shortfall_disposition'] ?? 'returned') === 'lost' ? 'lost' : 'returned');
             flash(current_locale() === 'am' ? '✓ ርክክቡ ተረጋግጧል!' : 'Delivery confirmed.');
         } elseif (isset($_POST['record_payment'])) {
             if (!has_role(['super_admin', 'general_manager', 'finance_officer', 'distribution_officer'])) {
@@ -98,6 +98,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $bankAccountId = !empty($_POST['bank_account_id']) ? (int)$_POST['bank_account_id'] : null;
             dispatch_record_payment($dispatchId, $amount, $method, $refNo, $notes, (int)$currentUser['id'], $bankAccountId);
             flash(current_locale() === 'am' ? '✓ ክፍያው በተሳካ ሁኔታ ተመዝግቧል!' : 'Payment recorded successfully.');
+        } elseif (isset($_POST['mark_failed'])) {
+            dispatch_mark_failed((int)$_POST['dispatch_id']);
+            flash(current_locale() === 'am' ? '✓ መላኪያው አልተሳካም ተብሏል፤ ክምችት ተመልሷል፣ ተሽከርካሪ ነፃ ሆኗል!' : 'Marked failed; stock returned, vehicle freed.');
+        } elseif (isset($_POST['refund_overpayment'])) {
+            if (!has_role(['super_admin', 'general_manager', 'finance_officer'])) throw new RuntimeException('Unauthorized.');
+            dispatch_refund_overpayment((int)$_POST['dispatch_id'], (float)$_POST['amount'], $_POST['payment_method'] ?? 'cash', !empty($_POST['bank_account_id']) ? (int)$_POST['bank_account_id'] : null, (int)$currentUser['id']);
+            flash(current_locale() === 'am' ? '✓ ትርፍ ክፍያ ተመልሷል!' : 'Overpayment refunded.');
         } elseif (isset($_POST['cancel_dispatch'])) {
             if (!has_role(['super_admin', 'general_manager', 'distribution_officer'])) {
                 throw new RuntimeException(current_locale() === 'am' ? 'ይህንን ተግባር ለማከናወን ፈቃድ የለዎትም።' : 'Unauthorized.');
@@ -156,7 +163,7 @@ $dispatches = db()->query(
 <div class="card" style="max-width:700px;margin-bottom:24px">
     <h3 style="margin-top:0">🚚 <?= current_locale() === 'am' ? 'አዲስ የምርት ስርጭት / ሽያጭ መዝግብ' : 'Record New Dispatch' ?></h3>
     <form method="post" id="dispatchForm"><?= csrf_field() ?>
-        <input type="hidden" name="create_dispatch" value="1">
+        <input type="hidden" name="create_dispatch" value="1"><input type="hidden" name="idempotency_key" value="<?= bin2hex(random_bytes(16)) ?>">
 
         <div class="form-group">
             <label><?= current_locale() === 'am' ? 'የስርጭት / የመላኪያ ዓይነት *' : 'Delivery Type *' ?></label>
@@ -316,6 +323,23 @@ $dispatches = db()->query(
                             <small class="text-muted"><?= h($d['creator_role']) ?></small>
                         </td>
                         <td>
+                            <div style="font-size:11px;margin-bottom:4px"><?= h($d['status']) ?><?= !empty($d['quantity_delivered']) || $d['quantity_delivered'] !== null ? ' · delivered ' . number_format((float)$d['quantity_delivered'],2) : '' ?></div>
+                            <?php if ($d['status'] === 'dispatched'): ?>
+                                <form method="post" style="display:block;margin-bottom:4px"><?= csrf_field() ?>
+                                    <input type="hidden" name="confirm_delivery" value="1"><input type="hidden" name="dispatch_id" value="<?= (int)$d['id'] ?>">
+                                    <input type="number" step="0.01" min="0" max="<?= (float)$d['quantity_dispatched'] ?>" name="delivered_quantity" value="<?= (float)$d['quantity_dispatched'] ?>" style="width:70px" required>
+                                    <select name="shortfall_disposition"><option value="returned">ጎድሎ ተመልሷል</option><option value="lost">ጠፍቷል/ተበላሽቷል</option></select>
+                                    <button type="submit" class="btn" style="padding:3px 8px;font-size:11px">✓ ርክክብ አረጋግጥ</button>
+                                </form>
+                                <?php if ((float)$d['amount_paid'] <= 0): ?>
+                                <form method="post" style="display:inline"><?= csrf_field() ?><input type="hidden" name="mark_failed" value="1"><input type="hidden" name="dispatch_id" value="<?= (int)$d['id'] ?>"><button type="submit" class="btn secondary" style="padding:3px 8px;font-size:11px">አልተሳካም</button></form>
+                                <?php endif; ?>
+                            <?php endif; ?>
+                            <?php $overpaid = round((float)$d['amount_paid'] - (float)$d['total_price'], 2); if ($overpaid > 0 && has_role(['super_admin','general_manager','finance_officer'])): ?>
+                                <form method="post" style="display:block;margin-top:4px"><?= csrf_field() ?><input type="hidden" name="refund_overpayment" value="1"><input type="hidden" name="dispatch_id" value="<?= (int)$d['id'] ?>">
+                                <input type="number" step="0.01" min="0.01" max="<?= $overpaid ?>" name="amount" value="<?= $overpaid ?>" style="width:80px" required>
+                                <button type="submit" class="btn secondary" style="padding:3px 8px;font-size:11px">ትርፍ <?= number_format($overpaid,2) ?> መልስ</button></form>
+                            <?php endif; ?>
                             <?php if ($d['status'] === 'cancelled'): ?>
                                 <span class="badge" style="background:#ffebee;color:#c62828">የተሰረዘ</span>
                             <?php elseif ((float)$d['amount_paid'] <= 0 && has_role(['super_admin', 'general_manager', 'distribution_officer'])): ?>
