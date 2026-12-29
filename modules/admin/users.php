@@ -173,19 +173,85 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['edit_user'])) {
     exit;
 }
 
+// Handle employee link/unlink (super_admin only — whole page is).
+// Self-service needs employees.user_id; until now there was no UI here
+// to fix a wrong/missing link, so a worker could never see own records.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['link_employee']) || isset($_POST['unlink_employee']))) {
+    csrf_verify();
+    $uid   = (int) ($_POST['user_id'] ?? 0);
+    $empId = (int) ($_POST['employee_id'] ?? 0);
+    try {
+        if ($uid <= 0 || $empId <= 0) {
+            throw new InvalidArgumentException(current_locale() === 'am' ? 'ተጠቃሚና ሰራተኛ ይምረጡ።' : 'Select a user and an employee.');
+        }
+        db()->beginTransaction();
+        $uStmt = db()->prepare("SELECT u.name, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ? FOR UPDATE");
+        $uStmt->execute([$uid]);
+        $targetUser = $uStmt->fetch();
+        if (!$targetUser) {
+            throw new RuntimeException(current_locale() === 'am' ? 'ተጠቃሚው አልተገኘም።' : 'User not found.');
+        }
+        $eStmt = db()->prepare("SELECT full_name, employee_number, status, user_id FROM employees WHERE id = ? FOR UPDATE");
+        $eStmt->execute([$empId]);
+        $targetEmp = $eStmt->fetch();
+        if (!$targetEmp) {
+            throw new RuntimeException(current_locale() === 'am' ? 'ሰራተኛው አልተገኘም።' : 'Employee not found.');
+        }
+        if (isset($_POST['link_employee'])) {
+            if ($targetUser['role_name'] === 'super_admin') {
+                throw new RuntimeException(current_locale() === 'am' ? 'የበላይ ኃላፊ ከሰራተኛ መዝገብ ጋር ሊያያዝ አይችልም።' : 'A super_admin cannot be linked to an employee record.');
+            }
+            if (!in_array($targetEmp['status'], ['active', 'on_leave'], true)) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ንቁ ያልሆነ ሰራተኛ ሊያያዝ አይችልም።' : 'Only an active/on-leave employee can be linked.');
+            }
+            if (!empty($targetEmp['user_id'])) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ይህ ሰራተኛ አስቀድሞ ከሌላ ተጠቃሚ ጋር ተያይዟል። መጀመሪያ ትስስሩን ይፍቱ።' : 'This employee is already linked to another user. Unlink first.');
+            }
+            // employee_link_user() re-checks super_admin + user-not-linked-elsewhere.
+            employee_link_user($empId, $uid);
+            db()->commit();
+            flash(current_locale() === 'am'
+                ? "✓ {$targetEmp['full_name']} ከተጠቃሚ {$targetUser['name']} ጋር ተያይዟል።"
+                : "Linked {$targetEmp['full_name']} to user {$targetUser['name']}.");
+        } else {
+            if ((int)($targetEmp['user_id'] ?? 0) !== $uid) {
+                throw new RuntimeException(current_locale() === 'am' ? 'ይህ ሰራተኛ ከዚህ ተጠቃሚ ጋር አልተያያዘም።' : 'This employee is not linked to this user.');
+            }
+            employee_link_user($empId, null);
+            db()->commit();
+            flash(current_locale() === 'am'
+                ? "✓ የ{$targetEmp['full_name']} ትስስር ተፈትቷል።"
+                : "Unlinked {$targetEmp['full_name']}.");
+        }
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
+        flash($e->getMessage(), 'error');
+    }
+    header('Location: ' . BASE_URL . '/modules/admin/users.php');
+    exit;
+}
+
 require_once __DIR__ . '/../../includes/header.php';
 
 $users = db()->query(
     "SELECT u.id, u.name, u.email, u.is_active, u.two_factor_enabled, u.last_login_at, u.created_at,
             r.name AS role_name, r.id AS role_id,
-            d.name AS department_name, d.id AS department_id
+            d.name AS department_name, d.id AS department_id,
+            e.id AS employee_id, e.full_name AS employee_name,
+            e.employee_number, e.status AS employee_status
      FROM users u
      JOIN roles r ON r.id = u.role_id
      LEFT JOIN departments d ON d.id = u.department_id
+     LEFT JOIN employees e ON e.id = (SELECT MIN(e2.id) FROM employees e2 WHERE e2.user_id = u.id)
      ORDER BY u.created_at DESC"
 )->fetchAll();
 
 $roles = db()->query("SELECT id, name, description FROM roles ORDER BY name")->fetchAll();
+$unlinkedEmployees = db()->query(
+    "SELECT id, full_name, employee_number FROM employees
+     WHERE user_id IS NULL AND status IN ('active', 'on_leave')
+     ORDER BY full_name ASC"
+)->fetchAll();
 $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fetchAll();
 ?>
 
@@ -207,6 +273,7 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
                 <th><?= h(t('login.email', 'Email')) ?></th>
                 <th><?= current_locale() === 'am' ? 'የስራ ሚና' : 'Role' ?></th>
                 <th><?= current_locale() === 'am' ? 'መምሪያ' : 'Department' ?></th>
+                <th><?= current_locale() === 'am' ? 'የሰራተኛ መዝገብ' : 'Employee Record' ?></th>
                 <th><?= current_locale() === 'am' ? 'የመጨረሻ መግቢያ' : 'Last Login' ?></th>
                 <th><?= h(t('common.status', 'Status')) ?></th>
                 <th>2FA</th>
@@ -220,6 +287,39 @@ $departments = db()->query("SELECT id, name FROM departments ORDER BY name")->fe
                 <td><?= h($u['email']) ?></td>
                 <td><span class="badge"><?= h(str_replace('_', ' ', $u['role_name'])) ?></span></td>
                 <td><?= h($u['department_name'] ?? '—') ?></td>
+                <td style="font-size:12px">
+                    <?php if (!empty($u['employee_id'])): ?>
+                        <strong><?= h($u['employee_name']) ?></strong>
+                        <span class="text-muted">(<?= h($u['employee_number'] ?? '') ?>)</span>
+                        <form method="post" style="display:block;margin-top:4px">
+                            <?= csrf_field() ?>
+                            <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
+                            <input type="hidden" name="employee_id" value="<?= (int)$u['employee_id'] ?>">
+                            <label style="font-size:11px"><input type="checkbox" required> <?= current_locale() === 'am' ? 'እርግጠኛ ነኝ' : 'Sure' ?></label>
+                            <button type="submit" name="unlink_employee" value="1" class="btn secondary" style="padding:2px 8px;font-size:11px;margin-bottom:0">
+                                🔓 <?= current_locale() === 'am' ? 'ትስስር ፍታ' : 'Unlink' ?>
+                            </button>
+                        </form>
+                    <?php elseif ($u['role_name'] === 'super_admin'): ?>
+                        <span class="text-muted">—</span>
+                    <?php elseif (!empty($unlinkedEmployees)): ?>
+                        <form method="post" style="display:flex;gap:4px;align-items:center">
+                            <?= csrf_field() ?>
+                            <input type="hidden" name="user_id" value="<?= (int)$u['id'] ?>">
+                            <select name="employee_id" required style="font-size:12px;padding:3px;max-width:170px">
+                                <option value="">— <?= current_locale() === 'am' ? 'ሰራተኛ ምረጥ' : 'Select employee' ?> —</option>
+                                <?php foreach ($unlinkedEmployees as $ue): ?>
+                                    <option value="<?= (int)$ue['id'] ?>"><?= h($ue['full_name']) ?> (<?= h($ue['employee_number'] ?? '') ?>)</option>
+                                <?php endforeach; ?>
+                            </select>
+                            <button type="submit" name="link_employee" value="1" class="btn secondary" style="padding:2px 8px;font-size:11px;margin-bottom:0">
+                                🔗 <?= current_locale() === 'am' ? 'አያይዝ' : 'Link' ?>
+                            </button>
+                        </form>
+                    <?php else: ?>
+                        <span class="text-muted"><?= current_locale() === 'am' ? 'ያልተያያዘ ሰራተኛ የለም' : 'No unlinked employee' ?></span>
+                    <?php endif; ?>
+                </td>
                 <td class="text-muted" style="font-size:12px"><?= $u['last_login_at'] ? h(eth_datetime($u['last_login_at'])) : (current_locale() === 'am' ? 'አልገባም' : 'Never') ?></td>
                 <td>
                     <?php if ($u['is_active']): ?>
