@@ -96,6 +96,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $source    = trim($_POST['repayment_source'] ?? 'direct_cash');
             $notes     = trim($_POST['notes'] ?? '');
 
+            if ($source !== 'direct_cash') { throw new InvalidArgumentException('Manual repayment must be direct cash; clearance offset only via clearance.'); }
+            if ($repayDate > date('Y-m-d')) { throw new InvalidArgumentException('Repayment date cannot be future.'); }
             if ($loanId <= 0 || $repayAmt <= 0) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'ትክክለኛ የብድር መለያ እና የመመለሻ መጠን ያስገቡ።' : 'Valid loan and positive amount required.');
             }

@@ -45,7 +45,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException(current_locale() === 'am' ? 'ይህ የባንክ ዕዳ አልተገኘም ወይም ቀድሞ ተከፍሏል።' : 'Bank debt not found or already paid.');
             }
 
-            $settleAmount = (float)($debt['remaining_amount'] > 0 ? $debt['remaining_amount'] : $debt['principal_amount']);
+            $settleAmount = (float)$debt['remaining_amount'];
+            if ($settleAmount <= 0) { throw new RuntimeException('Bank debt remaining amount is zero.'); }
             $payMethod = 'bank';
             if ($bankAccId) {
                 $bStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");

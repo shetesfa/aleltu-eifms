@@ -1325,7 +1325,13 @@ function finance_record_transaction(
     } elseif (in_array($dir, ['out', 'outflow', 'withdrawal', 'expense'], true)) {
         $normDirection = 'outflow';
     } else {
-        $normDirection = 'inflow';
+        throw new InvalidArgumentException('Invalid transaction direction.');
+    }
+    if (!is_finite($amount) || $amount <= 0) {
+        throw new InvalidArgumentException('Transaction amount must be greater than zero.');
+    }
+    if (in_array(strtolower(trim($category)), ['opening_balance','internal_transfer'], true) && $sourceTable === 'fin_expenses') {
+        throw new InvalidArgumentException('Reserved transaction category.');
     }
 
     if ($bankAccountId === null || $bankAccountId <= 0) {
@@ -1604,6 +1610,8 @@ function finance_internal_transfer(int $fromAccountId, int $toAccountId, float $
              VALUES ('inflow', ?, 'general_overhead', 'internal_transfer', 'fin_bank_accounts', ?, CURDATE(), ?, ?, ?, ?, ?)"
         );
         $stmtIn->execute([$amount, $toAccountId, $descIn, $userId, $toMethod, $toAccountId, $transferRef]);
+        $pdo->prepare("UPDATE fin_bank_accounts SET current_balance = current_balance - ? WHERE id = ?")->execute([$amount, $fromAccountId]);
+        $pdo->prepare("UPDATE fin_bank_accounts SET current_balance = current_balance + ? WHERE id = ?")->execute([$amount, $toAccountId]);
 
         $pdo->commit();
         log_activity('finance', 'create', 'fin_transactions', $fromAccountId, "Internal transfer {$transferRef}: {$amount} ETB from {$fromAcc['bank_name']} to {$toAcc['bank_name']}");
@@ -1621,7 +1629,7 @@ function finance_internal_transfer(int $fromAccountId, int $toAccountId, float $
 function finance_receivables_summary(): array
 {
     $total = (float) db()->query(
-        "SELECT COALESCE(SUM(total_price - amount_paid), 0) FROM dist_dispatches WHERE payment_status != 'paid' AND status NOT IN ('failed', 'cancelled')"
+        "SELECT COALESCE(SUM(GREATEST(total_price - amount_paid, 0)), 0) FROM dist_dispatches WHERE payment_status != 'paid' AND status NOT IN ('failed', 'cancelled')"
     )->fetchColumn();
 
     $byDriver = db()->query(
@@ -1629,7 +1637,7 @@ function finance_receivables_summary(): array
                 COUNT(*) AS dispatch_count,
                 COALESCE(SUM(d.total_price),0) AS total_value,
                 COALESCE(SUM(d.amount_paid),0) AS paid,
-                COALESCE(SUM(d.total_price - d.amount_paid),0) AS outstanding,
+                COALESCE(SUM(GREATEST(d.total_price - d.amount_paid, 0)),0) AS outstanding,
                 d.payment_status
          FROM dist_dispatches d
          LEFT JOIN dist_vehicles v ON v.id = d.vehicle_id
@@ -1647,9 +1655,9 @@ function finance_receivables_summary(): array
 function finance_payables_summary(): array
 {
     $total = (float) db()->query(
-        "SELECT COALESCE(SUM(total_amount - amount_paid), 0)
+        "SELECT COALESCE(SUM(GREATEST(total_amount - amount_paid, 0)), 0)
          FROM fin_purchase_orders
-         WHERE payment_status != 'paid' AND status NOT IN ('draft','cancelled')"
+         WHERE payment_status != 'paid' AND status = 'received'"
     )->fetchColumn();
 
     $bySupplier = db()->query(
@@ -1657,9 +1665,9 @@ function finance_payables_summary(): array
                 COUNT(*) AS po_count,
                 COALESCE(SUM(po.total_amount),0) AS total_ordered,
                 COALESCE(SUM(po.amount_paid),0) AS paid,
-                COALESCE(SUM(po.total_amount - po.amount_paid),0) AS outstanding
+                COALESCE(SUM(GREATEST(po.total_amount - po.amount_paid, 0)),0) AS outstanding
          FROM fin_purchase_orders po
-         WHERE po.payment_status != 'paid' AND po.status NOT IN ('draft','cancelled')
+         WHERE po.payment_status != 'paid' AND po.status = 'received'
          GROUP BY po.supplier_name
          ORDER BY outstanding DESC"
     )->fetchAll();
@@ -1787,7 +1795,7 @@ function finance_revenue_vs_collected(?string $dateFrom = null, ?string $dateTo 
     $stmt = db()->prepare(
         "SELECT COALESCE(SUM(total_price),0) AS total_revenue,
                 COALESCE(SUM(amount_paid),0) AS cash_collected,
-                COALESCE(SUM(total_price - amount_paid),0) AS outstanding
+                COALESCE(SUM(GREATEST(total_price - amount_paid, 0)),0) AS outstanding
          FROM dist_dispatches WHERE {$where}"
     );
     $stmt->execute($params);
@@ -3680,6 +3688,9 @@ function dispatch_mark_failed(int $dispatchId): void
         $dispatch = $stmt->fetch();
         if (!$dispatch || $dispatch['status'] !== 'dispatched') {
             throw new RuntimeException('This dispatch cannot be marked failed from its current status.');
+        }
+        if ((float)($dispatch['amount_paid'] ?? 0) > 0) {
+            throw new RuntimeException('Paid dispatch cannot be marked failed; refund payment first.');
         }
         $claim = db()->prepare("UPDATE dist_dispatches SET status = 'failed', confirmed_at = NOW() WHERE id = ? AND status = 'dispatched'");
         $claim->execute([$dispatchId]);
@@ -6156,7 +6167,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
             'color'   => '#e65100',
             'scope'   => 'poultry',
             'is_profit_center' => true,
-            'product_classes' => ['eggs', 'poultry_meat', 'birds', 'general'],
+            'product_classes' => ['eggs', 'poultry_meat', 'birds'],
             'sku_prefix'      => 'EGG%',
         ],
         'fish' => [
@@ -6287,7 +6298,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
             "SELECT id, transaction_date, amount, payment_method, description, category
              FROM fin_transactions
              WHERE unit_tag = ? AND direction = 'inflow' 
-               AND category NOT IN ('internal_transfer', 'sales_revenue')
+               AND category NOT IN ('internal_transfer', 'sales_revenue', 'product_sales')
                AND transaction_date BETWEEN ? AND ?
              ORDER BY transaction_date DESC"
         );
