@@ -51,6 +51,7 @@ $stmtInt->execute([$yearStart]); $ytdExp += (float)$stmtInt->fetchColumn();
 $stmtSal = db()->prepare("SELECT COALESCE(SUM(total_paid), 0) FROM fin_payslips ps JOIN fin_payroll_runs pr ON pr.id = ps.payroll_run_id WHERE pr.period_start >= ?");
 $stmtSal->execute([$yearStart]);
 $ytdSal = (float)$stmtSal->fetchColumn();
+try { $ytdSal += (float)db()->query("SELECT COALESCE(SUM(amount),0) FROM fin_payroll_remittances WHERE payment_date >= '{$yearStart}'")->fetchColumn(); } catch (Throwable $e) {}
 // 5. Procurement payments disbursed
 $stmtPurch = db()->prepare("SELECT COALESCE(SUM(amount_paid), 0) FROM fin_purchase_orders WHERE created_at >= ?");
 $stmtPurch->execute([$yearStart]);

@@ -37,6 +37,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             
             payroll_record_payment($payslipId, $amount, $accName, $notes, current_user()['id'], $bankAccId);
             flash(current_locale() === 'am' ? '✓ የደመወዝ ክፍያ በተሳካ ሁኔታ ተመዝግቧል!' : 'Salary payment transaction recorded.');
+        } elseif (isset($_POST['record_remittance']) && $canExecutePayroll) {
+            payroll_record_remittance((int)$_POST['run_id'], (string)$_POST['remittance_type'], (float)$_POST['amount'], (int)($_POST['bank_account_id'] ?? 0) ?: null, trim($_POST['notes'] ?? ''), (int)current_user()['id']);
+            flash(current_locale() === 'am' ? '✓ የጡረታ/ግብር ክፍያ ተመዝግቧል!' : 'Pension/tax remittance recorded.');
         } elseif (isset($_POST['add_bonus_allowance'])) {
             $payslipId = (int)$_POST['payslip_id'];
             $bonusAmount = (float)$_POST['bonus_amount'];
@@ -535,6 +538,31 @@ if ($selectedRunId > 0) {
                     </div>
                 </div>
 
+                <?php if ($isFinalized && $canExecutePayroll): $remDue = payroll_remittance_due((int)$run['id']); ?>
+                <div style="background:var(--hover);padding:12px 14px;border-radius:8px;margin-bottom:12px">
+                    <strong>🏛️ <?= current_locale()==='am' ? 'ጡረታና ግብር ክፍያ (Remittance)' : 'Pension & Tax Remittance' ?></strong>
+                    <div style="font-size:13px;margin:6px 0">
+                        Pension due <?= number_format($remDue['pension_due'],2) ?> · paid <?= number_format($remDue['pension_paid'],2) ?> · <strong>remaining <?= number_format($remDue['pension_remaining'],2) ?> ETB</strong><br>
+                        Tax due <?= number_format($remDue['tax_due'],2) ?> · paid <?= number_format($remDue['tax_paid'],2) ?> · <strong>remaining <?= number_format($remDue['tax_remaining'],2) ?> ETB</strong>
+                    </div>
+                    <?php if ($remDue['pension_remaining'] > 0.01 || $remDue['tax_remaining'] > 0.01): ?>
+                    <form method="post" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><?= csrf_field() ?>
+                        <input type="hidden" name="record_remittance" value="1">
+                        <input type="hidden" name="run_id" value="<?= (int)$run['id'] ?>">
+                        <select name="remittance_type" required style="padding:6px">
+                            <?php if ($remDue['pension_remaining'] > 0.01): ?><option value="pension">Pension (ጡረታ)</option><?php endif; ?>
+                            <?php if ($remDue['tax_remaining'] > 0.01): ?><option value="tax">Tax (ግብር)</option><?php endif; ?>
+                        </select>
+                        <input type="number" name="amount" step="0.01" min="0.01" required placeholder="Amount ETB" style="padding:6px;width:130px">
+                        <select name="bank_account_id" style="padding:6px">
+                            <?php foreach ($bankAccounts as $ba): ?><option value="<?= (int)$ba['id'] ?>"><?= h($ba['bank_name']) ?></option><?php endforeach; ?>
+                        </select>
+                        <input type="text" name="notes" placeholder="Receipt / notes" style="padding:6px">
+                        <button class="btn" type="submit" style="padding:6px 14px">💸 <?= current_locale()==='am' ? 'ክፈል' : 'Pay' ?></button>
+                    </form>
+                    <?php else: ?><div style="color:#2e7d32;font-weight:700">✓ Pension & tax fully remitted</div><?php endif; ?>
+                </div>
+                <?php endif; ?>
                 <!-- Payout Filter Toolbar & Search -->
                 <?php
                 $deptsInRun = array_values(array_unique(array_filter(array_column($payslips, 'dept_name'))));
