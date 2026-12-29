@@ -1,7 +1,7 @@
 <?php
 require_once __DIR__ . '/../../includes/functions.php';
 require_once __DIR__ . '/../../includes/auth.php';
-require_role(['general_manager', 'warehouse_keeper']);
+require_role(['super_admin', 'general_manager', 'warehouse_keeper']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_feed_burn'])) {
     csrf_verify();

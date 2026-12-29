@@ -30,8 +30,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     flash(current_locale() === 'am' ? '✓ የዓሳ መመገቢያ ተመዝግቧል (ማስጠንቀቂያ፦ በመጋዘን በቂ የዓሣ መኖ ስላልነበረ ከክምችት አልተቀነሰም)።' : 'Fish feeding recorded (Warning: insufficient warehouse fish feed stock — warehouse was not deducted).');
                 }
             } else {
-                log_activity('fish', 'feeding', 'fish_ponds', $pondId, "Fed {$quantityKg}kg of {$feedType} on {$feedDate}");
-                flash(current_locale() === 'am' ? '✓ የዓሳ መመገቢያ ተመዝግቧል።' : 'Fish feeding recorded successfully.');
+                throw new RuntimeException(current_locale() === 'am' ? 'በዚህ ገንዳ ንቁ የዓሳ ክምችት የለም።' : 'No active fish stock in this pond.');
             }
         }
         header("Location: " . BASE_URL . "/modules/fish/feeding.php");

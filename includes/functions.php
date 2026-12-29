@@ -95,13 +95,13 @@ function cow_register(array $data): int
 // FR-D11 / BR-D01: closes the cow's lifecycle permanently. History preserved, never deleted.
 function cow_record_exit(int $cowId, array $data): void
 {
-    $cow = db()->query("SELECT * FROM dairy_cows WHERE id = " . (int) $cowId)->fetch();
-    if (!$cow || !cow_is_active($cow)) {
-        throw new RuntimeException("Cow is already {$cow['lifecycle_status']} and cannot be exited again (BR-D01).");
-    }
-
     db()->beginTransaction();
     try {
+        $stmtCow = db()->prepare("SELECT * FROM dairy_cows WHERE id = ? FOR UPDATE");
+        $stmtCow->execute([$cowId]); $cow = $stmtCow->fetch();
+        if (!$cow) throw new RuntimeException('Cow not found.');
+        if (!cow_is_active($cow)) throw new RuntimeException("Cow is already {$cow['lifecycle_status']} and cannot be exited again (BR-D01).");
+        if (!in_array($data['exit_type'] ?? '', ['sale','death'], true)) throw new InvalidArgumentException('Invalid exit type.');
         $stmt = db()->prepare(
             "INSERT INTO dairy_cow_exit_records (cow_id, exit_type, exit_date, cause_of_death, buyer_name, sale_price, notes, recorded_by)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
@@ -117,14 +117,15 @@ function cow_record_exit(int $cowId, array $data): void
 
         // Auto-book sale revenue to Finance treasury
         if ($data['exit_type'] === 'sale' && !empty($data['sale_price']) && (float)$data['sale_price'] > 0) {
-            $salePrice = (float)$data['sale_price'];
+            $salePrice = round((float)$data['sale_price'], 2);
             $method = $data['payment_method'] ?? 'bank';
             $buyer = $data['buyer_name'] ?: 'Buyer';
             $desc = "የከብት ሽያጭ ገቢ: ላም ታግ #{$cow['tag_number']} ለ {$buyer}";
 
             if ($method === 'split') {
-                $cashPart = (float)($data['split_cash_amount'] ?? ($salePrice / 2));
-                $bankPart = max(0, $salePrice - $cashPart);
+                $cashPart = round((float)($data['split_cash_amount'] ?? ($salePrice / 2)), 2);
+                if (!is_finite($cashPart) || $cashPart < 0 || $cashPart > $salePrice) throw new InvalidArgumentException('Split cash amount must be between 0 and sale price.');
+                $bankPart = round($salePrice - $cashPart, 2);
                 if ($cashPart > 0) {
                     finance_record_transaction('inflow', $cashPart, 'dairy', 'livestock_sale', date('Y-m-d'), $desc . ' (በጥሬ ገንዘብ)', 'dairy_cow_exit_records', $cowId, null, 'cash', null);
                 }
@@ -530,8 +531,9 @@ function stock_receive(int $warehouseId, int $stockItemId, float $quantity, stri
 
 function store_issue_stock(int $warehouseId, int $stockItemId, float $quantity, string $destinationType, ?string $referenceType = null, ?int $referenceId = null, bool $allowExpired = false, ?string $movementType = null, ?string $notes = null): array
 {
-    if ($quantity <= 0) {
-        throw new InvalidArgumentException('Issue quantity must be greater than zero.');
+    $quantity = round($quantity,2);
+    if ($quantity < 0.01) {
+        throw new InvalidArgumentException('Issue quantity must be at least 0.01.');
     }
 
     $ownsTx = false;
@@ -758,6 +760,10 @@ function poultry_egg_collection_record(int $flockId, string $date, int $round, i
     if ($whole < 0 || $cracked < 0 || $broken < 0) {
         throw new InvalidArgumentException('Egg counts cannot be negative.');
     }
+    if ($round < 1 || $round > 10 || $date > date('Y-m-d')) throw new InvalidArgumentException('Invalid egg round or future date.');
+    $dup = db()->prepare("SELECT id FROM poultry_egg_collections WHERE flock_id=? AND collection_date=? AND round_no=?");
+    $dup->execute([$flockId,$date,$round]);
+    if ($dup->fetch()) throw new RuntimeException('Egg collection already recorded for this flock, date and round.');
     $userId = (function_exists('current_user') && current_user()) ? (int)(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1;
     $stmt = db()->prepare(
         "INSERT INTO poultry_egg_collections (flock_id, collection_date, round_no, whole_count, cracked_count, broken_count, recorded_by)
@@ -1994,6 +2000,7 @@ function expense_reject(int $expenseId): void
  */
 function purchase_request_create(array $data): int
 {
+    if ((int)($data['stock_item_id'] ?? 0) <= 0 || (float)($data['quantity'] ?? 0) < 0.01) throw new InvalidArgumentException('Purchase request needs an item and quantity at least 0.01.');
     $stmt = db()->prepare(
         "INSERT INTO fin_purchase_requests (stock_item_id, quantity, justification, requested_by, status)
          VALUES (?, ?, ?, ?, 'pending')"
@@ -2009,18 +2016,17 @@ function purchase_request_create(array $data): int
 // depending on the configurable threshold in `settings`.
 function purchase_order_create_from_request(int $requestId, string $supplierName, float $unitPrice): int
 {
-    $pr = db()->query("SELECT * FROM fin_purchase_requests WHERE id = " . (int) $requestId)->fetch();
-    if (!$pr || $pr['status'] !== 'pending') {
-        throw new RuntimeException('Purchase request is not pending.');
-    }
-
-    $threshold = (float) (setting_get('po_approval_threshold') ?? 10000);
-    $total = $unitPrice * (float) $pr['quantity'];
-    $status = $total > $threshold ? 'pending_approval' : 'approved';
-    $matReqId = !empty($pr['material_request_id']) ? (int)$pr['material_request_id'] : null;
+    if ($unitPrice <= 0 || trim($supplierName) === '') throw new InvalidArgumentException('Supplier and unit price above zero are required.');
 
     db()->beginTransaction();
     try {
+        $prStmt = db()->prepare("SELECT * FROM fin_purchase_requests WHERE id=? FOR UPDATE");
+        $prStmt->execute([$requestId]); $pr = $prStmt->fetch();
+        if (!$pr || $pr['status'] !== 'pending') throw new RuntimeException('Purchase request is not pending.');
+        $threshold = (float) (setting_get('po_approval_threshold') ?? 10000);
+        $total = round($unitPrice * (float) $pr['quantity'], 2);
+        $status = $total > $threshold ? 'pending_approval' : 'approved';
+        $matReqId = !empty($pr['material_request_id']) ? (int)$pr['material_request_id'] : null;
         $stmt = db()->prepare(
             "INSERT INTO fin_purchase_orders (purchase_request_id, material_request_id, supplier_name, stock_item_id, quantity, unit_price, total_amount, status, created_by)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -2028,7 +2034,9 @@ function purchase_order_create_from_request(int $requestId, string $supplierName
         $stmt->execute([$requestId, $matReqId, $supplierName, $pr['stock_item_id'], $pr['quantity'], $unitPrice, $total, $status, (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)]);
         $poId = (int) db()->lastInsertId();
 
-        db()->prepare("UPDATE fin_purchase_requests SET status = 'converted_to_po' WHERE id = ?")->execute([$requestId]);
+        $claim = db()->prepare("UPDATE fin_purchase_requests SET status = 'converted_to_po' WHERE id = ? AND status='pending'");
+        $claim->execute([$requestId]);
+        if ($claim->rowCount() !== 1) throw new RuntimeException('Purchase request already converted.');
         db()->commit();
         log_activity('finance', 'create', 'fin_purchase_orders', $poId, "PO created for {$supplierName}, total {$total} ETB (Status: {$status})");
         return $poId;
@@ -2044,6 +2052,8 @@ function purchase_order_approve(int $poId): void
         throw new RuntimeException(current_locale() === 'am' ? 'የግዢ ትዕዛዝ (PO) ማጽደቅ የሚችለው ዋና ስራ አስኪያጅ (GM) ወይም Super Admin ብቻ ነው።' : 'Only General Manager or Super Admin can approve Purchase Orders.');
     }
     $approverId = (function_exists('current_user') && current_user()) ? (int)current_user()['id'] : 1;
+    $chk = db()->prepare("SELECT created_by FROM fin_purchase_orders WHERE id=?"); $chk->execute([$poId]);
+    if ((int)$chk->fetchColumn() === $approverId) throw new RuntimeException('You cannot approve your own purchase order.');
     $stmt = db()->prepare("UPDATE fin_purchase_orders SET status = 'approved', approved_by = ? WHERE id = ? AND status = 'pending_approval'");
     $stmt->execute([$approverId, $poId]);
     if ($stmt->rowCount() !== 1) {
@@ -3299,6 +3309,7 @@ function vet_subject_label(string $type, int $id): string
     }
 }
 
+if (!defined('VET_SUBJECT_TYPES')) { define('VET_SUBJECT_TYPES', ['dairy_cow'=>'Dairy Cow','poultry_flock'=>'Poultry Flock','fish_stock'=>'Fish Stock']); }
 function vet_subject_options(string $type): array
 {
     switch ($type) {
@@ -4780,8 +4791,9 @@ function dept_material_request_cancel_return(int $requestId, int $cancelledBy, s
 
 function stock_adjust_request(int $warehouseId, int $stockItemId, string $type, float $quantity, string $reason, int $userId): int
 {
-    if ($quantity <= 0) {
-        throw new InvalidArgumentException("Adjustment quantity must be greater than zero.");
+    if (!in_array($type, ['increase','decrease'], true)) throw new InvalidArgumentException('Invalid adjustment type.');
+    if ($quantity < 0.01) {
+        throw new InvalidArgumentException("Adjustment quantity must be at least 0.01.");
     }
     if (empty(trim($reason))) {
         throw new InvalidArgumentException("A valid reason is required for stock adjustments.");
@@ -6736,6 +6748,8 @@ function feed_formula_create(array $data, array $ingredients): int
             throw new InvalidArgumentException('Duplicate ingredient in formula.');
         }
         $seenItems[$itemId] = true;
+        $pctCheck = (float)($ing['percentage'] ?? 0);
+        if ($pctCheck <= 0 || $pctCheck > 100) throw new InvalidArgumentException('Each ingredient percentage must be above 0 and at most 100.');
         $sku = (string)db()->query("SELECT sku FROM wh_stock_items WHERE id = {$itemId}")->fetchColumn();
         if (!str_starts_with($sku, 'RAW-')) {
             throw new InvalidArgumentException('Formula ingredients must be raw ingredients (RAW-* items), not finished products.');
@@ -6821,7 +6835,7 @@ function feed_batch_produce(int $formulaId, float $producedKg, int $targetStockI
         throw new InvalidArgumentException("Finished feed target must be a FEED-* stock item.");
     }
 
-    $ingredients = db()->query("SELECT * FROM feed_formula_ingredients WHERE formula_id = " . (int)$formulaId)->fetchAll();
+    $ingredients = db()->query("SELECT * FROM feed_formula_ingredients WHERE formula_id = " . (int)$formulaId . " ORDER BY stock_item_id")->fetchAll();
     if (empty($ingredients)) {
         throw new RuntimeException("Formula has no ingredients configured.");
     }
@@ -6909,6 +6923,8 @@ function vet_treatment_administer(string $subjectType, int $subjectId, string $d
     }
 
     try {
+        if (!in_array($subjectType, ['dairy_cow','poultry_flock','fish_stock'], true) || $subjectId <= 0) throw new InvalidArgumentException('Invalid veterinary subject.');
+        if ((bool)$medicationStockItemId !== ($dosageQty > 0)) throw new InvalidArgumentException('Medication and dosage must be given together.');
         if ($medicationStockItemId && $dosageQty > 0) {
             $unitTag = match($subjectType) {
                 'dairy_cow' => 'dairy',
@@ -6935,7 +6951,7 @@ function vet_treatment_administer(string $subjectType, int $subjectId, string $d
             "INSERT INTO vet_health_records (subject_type, subject_id, record_date, condition_name, treatment, cost, photo_path, vet_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         )->execute([
-            $subjectType, $subjectId, $date, $condition ?: null, $treatment ?: null, $treatmentCost, $photoPath ?: null, $userId
+            $subjectType, $subjectId, $date, $condition ?: null, $treatment ?: null, 0, $photoPath ?: null, $userId
         ]);
 
         if ($subjectType === 'dairy_cow') {
