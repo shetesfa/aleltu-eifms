@@ -1874,6 +1874,7 @@ function expense_create(array $data): int
     $bankAccountId = !empty($data['bank_account_id']) ? (int)$data['bank_account_id'] : null;
     $withdrawalType = !empty($data['withdrawal_type']) ? trim($data['withdrawal_type']) : 'operating_expense';
     $recipientName = !empty($data['recipient_name']) ? trim($data['recipient_name']) : null;
+    if ($bankAccountId) finance_assert_sufficient_balance($bankAccountId, (float)$data['amount']);
 
     $stmt = db()->prepare(
         "INSERT INTO fin_expenses (unit_tag, category, amount, bank_account_id, withdrawal_type, expense_date, description, recipient_name, requested_by, status)
@@ -1907,6 +1908,7 @@ function expense_approve(int $expenseId, ?string $overrideReason = null): void
             throw new RuntimeException(current_locale() === 'am' ? 'በመጠባበቅ ላይ ያሉ ወጪዎች ብቻ ሊጸድቁ ይችላሉ።' : 'Only pending expenses can be approved.');
         }
         finance_assert_not_self_approve((int)$expense['requested_by'], "expense #{$expenseId}", $overrideReason);
+        if (!empty($expense['bank_account_id'])) finance_assert_sufficient_balance((int)$expense['bank_account_id'], (float)$expense['amount']);
 
         $updated = db()->prepare("UPDATE fin_expenses SET status = 'approved', approved_by = ? WHERE id = ? AND status = 'pending'");
         $updated->execute([(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1), $expenseId]);

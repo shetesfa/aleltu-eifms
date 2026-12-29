@@ -30,6 +30,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $overrideReason = trim($_POST['override_reason'] ?? '');
             $autoApprove = has_role(['super_admin']) && $overrideReason !== '';
             if ($autoApprove) finance_assert_not_self_approve((int)$currentUser['id'], 'direct expense entry', $overrideReason);
+            // Block at creation too (pending included): amount must not
+            // exceed the chosen account balance (Cash Safe -1000 case).
+            if ($bankId) finance_assert_sufficient_balance($bankId, $amount);
             $status = $autoApprove ? 'approved' : 'pending';
             $approverId = $autoApprove ? $currentUser['id'] : null;
 

@@ -90,7 +90,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 require_once __DIR__ . '/../../includes/header.php';
 
-$data = finance_payables_summary();
+try { $data = finance_payables_summary(); } catch (Throwable $e) { $data = ['total_payable'=>0,'supplier_payable'=>0,'payroll_net_due'=>0,'payroll_employer_pension_due'=>0,'by_supplier'=>[]]; }
 $bankAccounts = db()->query("SELECT * FROM fin_bank_accounts ORDER BY id ASC")->fetchAll();
 
 // Full list of unpaid / partial POs
@@ -133,7 +133,7 @@ $pos = db()->query(
     <div class="kpi card" style="border-left:5px solid #c62828;flex:1;min-width:240px">
         <div class="label" style="color:#c62828;font-size:13px">🔴 <?= current_locale() === 'am' ? 'ጠቅላላ ለአቅራቢዎች የሚፈለግ ዕዳ' : 'Total Outstanding to Suppliers' ?></div>
         <div class="value" style="color:#c62828;font-size:24px;font-weight:800;margin-top:4px">
-            <?= number_format($data['total_payable'], 2) ?> ETB</div><div style="font-size:12px">Suppliers <?= number_format($data['supplier_payable'] ?? 0,2) ?> + Draft payroll net <?= number_format($data['payroll_net_due'] ?? 0,2) ?> + Employer pension <?= number_format($data['payroll_employer_pension_due'] ?? 0,2)
+            <?= number_format($data['total_payable'], 2) ?> ETB</div><div style="font-size:12px">Suppliers <?= number_format($data['supplier_payable'] ?? 0,2) ?> + Draft payroll net <?= number_format($data['payroll_net_due'] ?? 0,2) ?> + Employer pension <?= number_format($data['payroll_employer_pension_due'] ?? 0,2) ?>
         </div>
     </div>
     <div class="kpi card" style="border-left:5px solid #0288d1;flex:1;min-width:240px">
