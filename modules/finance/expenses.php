@@ -25,8 +25,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የወጪ ምድብ ማስገባት ግዴታ ነው።' : 'Category is required.');
             }
 
-            // GM or Super Admin direct entry is auto-approved, others pending
-            $autoApprove = has_role(['super_admin', 'general_manager']);
+            // No self-approval: direct entry stays pending for another
+            // approver, unless super_admin gives an override reason (logged).
+            $overrideReason = trim($_POST['override_reason'] ?? '');
+            $autoApprove = has_role(['super_admin']) && $overrideReason !== '';
+            if ($autoApprove) finance_assert_not_self_approve((int)$currentUser['id'], 'direct expense entry', $overrideReason);
             $status = $autoApprove ? 'approved' : 'pending';
             $approverId = $autoApprove ? $currentUser['id'] : null;
 
@@ -71,7 +74,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif (isset($_POST['approve_expense'])) {
             require_role(['super_admin', 'general_manager']);
             $expId = (int)$_POST['expense_id'];
-            expense_approve($expId);
+            expense_approve($expId, trim($_POST['override_reason'] ?? '') ?: null);
             flash(current_locale() === 'am' ? '✓ ወጪው ጸድቆ በፋይናንስ መዝገብ ተይዟል።' : 'Expense approved and booked.');
         } elseif (isset($_POST['reject_expense'])) {
             require_role(['super_admin', 'general_manager']);
@@ -396,6 +399,7 @@ if (!empty($filterPerson)) {
                 <textarea name="description" rows="2" placeholder="የወጪው ዝርዝር ምክንያት..." style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)"></textarea>
             </div>
 
+            <input type="text" name="override_reason" placeholder="Super-admin self-approve override reason (only if approving own)" style="width:100%;padding:8px;margin-bottom:8px">
             <button type="submit" name="record_expense" class="btn primary" style="width:100%;padding:10px;font-size:14px;font-weight:700">
                 💾 ወጪውን መዝግብ (Save)
             </button>
@@ -491,7 +495,7 @@ if (!empty($filterPerson)) {
                                         <form method="post" onsubmit="return confirm('ወጪውን ማጽደቅ ይፈልጋሉ?');" style="margin:0">
                                             <?= csrf_field() ?>
                                             <input type="hidden" name="expense_id" value="<?= (int)$e['id'] ?>">
-                                            <button class="btn success" type="submit" name="approve_expense" style="padding:4px 8px;font-size:11px">✓ አጽድቅ</button>
+                                            <input type="text" name="override_reason" placeholder="override reason" style="width:110px;padding:4px;font-size:11px"><button class="btn success" type="submit" name="approve_expense" style="padding:4px 8px;font-size:11px">✓ አጽድቅ</button>
                                         </form>
                                         <form method="post" onsubmit="return confirm('ወጪውን ውድቅ ማድረግ ይፈልጋሉ?');" style="margin:0">
                                             <?= csrf_field() ?>

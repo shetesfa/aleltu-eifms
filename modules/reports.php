@@ -82,7 +82,7 @@ $stockValues = array_map(fn ($r) => round((float) $r['total'], 1), $stockRows);
 
 // ---- Top expense categories (approved, all-time) ----
 $expenseRows = db()->query(
-    "SELECT category, SUM(amount) AS total FROM fin_expenses WHERE status IN ('approved','paid') GROUP BY category ORDER BY total DESC LIMIT 6"
+    "SELECT category, SUM(amount) AS total FROM fin_expenses WHERE status IN ('approved','paid') AND category NOT LIKE '%(Salary Advance)%' AND category NOT LIKE '%(Staff Loan)%' GROUP BY category ORDER BY total DESC LIMIT 6"
 )->fetchAll();
 $expenseLabels = array_map(fn ($r) => mb_strimwidth($r['category'], 0, 12, '…'), $expenseRows);
 $expenseValues = array_map(fn ($r) => round((float) $r['total']), $expenseRows);

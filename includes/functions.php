@@ -1304,6 +1304,44 @@ function employee_performance(int $employeeId, string $start, string $end): arra
 
 const FINANCE_UNIT_TAGS = ['dairy', 'poultry', 'fish', 'feed_production', 'warehouse', 'distribution', 'general_overhead', 'veterinary'];
 
+
+// Live balance of one account (opening + inflows - outflows), matching
+// finance_balance_by_method incl. unlinked rows on first account of type.
+function finance_account_balance(int $accountId): float
+{
+    foreach (finance_balance_by_method()['_accounts'] as $acc) {
+        if ((int)($acc['id'] ?? 0) === $accountId) return (float)$acc['balance'];
+    }
+    throw new RuntimeException('Bank account not found.');
+}
+function finance_assert_sufficient_balance(?int $accountId, float $amount): void
+{
+    if (!$accountId) return; // no account row at all: nothing to check against
+    $available = finance_account_balance($accountId);
+    if ($amount > $available + 0.01) {
+        throw new RuntimeException(
+            'በቂ ቀሪ ሂሳብ የለም፦ ያለው ' . number_format($available, 2) . ' ብር ብቻ ነው፣ ክፍያው ' . number_format($amount, 2) .
+            ' ብር ነው። መጀመሪያ መነሻ ቀሪ ሂሳብ (opening balance) ወይም ገቢ አስገባ። ' .
+            "(Insufficient balance: available " . number_format($available, 2) . " ETB, payment " . number_format($amount, 2) .
+            " ETB. Enter the opening balance or income first.)"
+        );
+    }
+}
+// Self-approval guard: requester != approver. Super_admin may override
+// only with a reason, which is audit-logged.
+function finance_assert_not_self_approve(int $requesterId, string $what, ?string $overrideReason = null): void
+{
+    $me = (function_exists('current_user') && current_user()) ? current_user() : null;
+    if (!$me || (int)$me['id'] !== $requesterId) return;
+    $role = $me['role'] ?? $me['role_name'] ?? '';
+    if ($role === 'super_admin' && trim((string)$overrideReason) !== '') {
+        log_activity('finance', 'self_approve_override', 'fin_expenses', $requesterId,
+            "Super-admin self-approval override for {$what}: " . trim((string)$overrideReason));
+        return;
+    }
+    throw new RuntimeException('ራስህ የጠየቅኸውን ራስህ ማጽደቅ አትችልም፤ ሌላ አጽዳቂ ያስፈልጋል። (You cannot approve your own request; another approver is required. Super-admin override needs a reason.)');
+}
+
 // FR-FN01: every transaction carries a unit tag (BR-FN01).
 // Standardized signature with automatic bank balance synchronization.
 function finance_record_transaction(
@@ -1348,6 +1386,9 @@ function finance_record_transaction(
         }
     }
 
+    if ($normDirection === 'outflow' && strtolower(trim($category)) !== 'opening_balance') {
+        finance_assert_sufficient_balance($bankAccountId, $amount);
+    }
     $stmt = db()->prepare(
         "INSERT INTO fin_transactions (bank_account_id, direction, amount, payment_method, unit_tag, category, source_table, source_id, transaction_date, description, recorded_by)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -1646,7 +1687,14 @@ function finance_receivables_summary(): array
          ORDER BY outstanding DESC"
     )->fetchAll();
 
-    return ['total_receivable' => $total, 'by_driver' => $byDriver];
+    $staffLoan = 0.0;
+    try {
+        $staffLoan = (float) db()->query(
+            "SELECT COALESCE(SUM(remaining_amount),0) FROM fin_staff_loans WHERE status = 'active'"
+        )->fetchColumn();
+    } catch (Throwable $e) { /* loans not migrated yet */ }
+    return ['total_receivable' => $total + $staffLoan, 'customer_receivable' => $total,
+            'staff_loan_receivable' => $staffLoan, 'by_driver' => $byDriver];
 }
 
 /**
@@ -1672,7 +1720,23 @@ function finance_payables_summary(): array
          ORDER BY outstanding DESC"
     )->fetchAll();
 
-    return ['total_payable' => $total, 'by_supplier' => $bySupplier];
+    // Draft payroll is money already owed: net pay still unpaid +
+    // employer pension on those slips (memo until finalized/paid).
+    $payrollDue = 0.0; $payrollNet = 0.0; $payrollPension = 0.0;
+    try {
+        $row = db()->query(
+            "SELECT COALESCE(SUM(GREATEST(ps.net_pay - COALESCE(ps.total_paid,0), 0)),0) AS net_due,
+                    COALESCE(SUM(COALESCE(ps.pension_employer, ps.base_salary * 0.11)),0) AS pension_due
+             FROM fin_payslips ps JOIN fin_payroll_runs pr ON pr.id = ps.payroll_run_id
+             WHERE pr.status = 'draft'"
+        )->fetch();
+        $payrollNet = (float)($row['net_due'] ?? 0);
+        $payrollPension = (float)($row['pension_due'] ?? 0);
+        $payrollDue = $payrollNet + $payrollPension;
+    } catch (Throwable $e) { /* payroll tables not migrated yet */ }
+    return ['total_payable' => $total + $payrollDue, 'supplier_payable' => $total,
+            'payroll_net_due' => $payrollNet, 'payroll_employer_pension_due' => $payrollPension,
+            'by_supplier' => $bySupplier];
 }
 
 /**
@@ -1713,6 +1777,7 @@ function finance_dept_costs(string $unitTag, string $dateFrom, string $dateTo): 
         "SELECT category, COALESCE(SUM(amount),0) AS total
          FROM fin_expenses
          WHERE unit_tag = ? AND status = 'approved'
+           AND category NOT LIKE '%(Salary Advance)%' AND category NOT LIKE '%(Staff Loan)%'
            AND expense_date BETWEEN ? AND ?
          GROUP BY category ORDER BY total DESC"
     );
@@ -1831,7 +1896,7 @@ function expense_create(array $data): int
 }
 
 // §7 approval workflow: approving an expense also books it as a cash outflow.
-function expense_approve(int $expenseId): void
+function expense_approve(int $expenseId, ?string $overrideReason = null): void
 {
     db()->beginTransaction();
     try {
@@ -1841,6 +1906,7 @@ function expense_approve(int $expenseId): void
         if (!$expense || $expense['status'] !== 'pending') {
             throw new RuntimeException(current_locale() === 'am' ? 'በመጠባበቅ ላይ ያሉ ወጪዎች ብቻ ሊጸድቁ ይችላሉ።' : 'Only pending expenses can be approved.');
         }
+        finance_assert_not_self_approve((int)$expense['requested_by'], "expense #{$expenseId}", $overrideReason);
 
         $updated = db()->prepare("UPDATE fin_expenses SET status = 'approved', approved_by = ? WHERE id = ? AND status = 'pending'");
         $updated->execute([(function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1), $expenseId]);
