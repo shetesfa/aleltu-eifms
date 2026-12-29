@@ -61,7 +61,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'outflow',
                     $amount,
                     $unitTag,
-                    $cat,
+                    'expense',
                     $expDate,
                     $desc ?: "የወጪ ክፍያ #{$expId}",
                     'fin_expenses',

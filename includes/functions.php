@@ -1736,7 +1736,7 @@ function finance_payables_summary(): array
                     COALESCE(SUM(COALESCE(ps.pension_employer, ps.base_salary * 0.11)),0) AS pension_due,
                     COALESCE(SUM(COALESCE(ps.pension_employee,0) + COALESCE(ps.tax_amount,0)),0) AS statutory_due
              FROM fin_payslips ps JOIN fin_payroll_runs pr ON pr.id = ps.payroll_run_id
-             WHERE pr.status = 'draft'"
+             WHERE pr.status IN ('draft','finalized')"
         )->fetch();
         $payrollNet = (float)($row['net_due'] ?? 0);
         $payrollPension = (float)($row['pension_due'] ?? 0);
@@ -3642,9 +3642,9 @@ function dispatch_record_payment(int $dispatchId, float $amount, string $payment
 
         $currentPaid = (float) $disp['amount_paid'];
         $totalPrice  = (float) $disp['total_price'];
-        $remaining   = max(0, $totalPrice - $currentPaid);
-
-        if ($amount > ($remaining + 0.01)) {
+        $amount = round($amount, 2);
+        $remaining   = round(max(0, $totalPrice - $currentPaid), 2);
+        if ($remaining <= 0 || $amount > $remaining) {
             throw new RuntimeException("Payment of {$amount} ETB exceeds remaining balance of {$remaining} ETB.");
         }
 
@@ -6414,6 +6414,7 @@ function finance_department_profitability(?string $startDate = null, ?string $en
              FROM fin_expenses e
              LEFT JOIN fin_bank_accounts b ON b.id = e.bank_account_id
              WHERE e.unit_tag = ? AND e.status IN ('approved', 'paid')
+               AND e.category NOT LIKE '%(Salary Advance)%' AND e.category NOT LIKE '%(Staff Loan)%'
                AND e.expense_date BETWEEN ? AND ?
              ORDER BY e.expense_date DESC"
         );
