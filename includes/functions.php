@@ -1741,6 +1741,23 @@ function finance_payables_summary(): array
         $payrollNet = (float)($row['net_due'] ?? 0);
         $payrollPension = (float)($row['pension_due'] ?? 0);
         $payrollStatutory = (float)($row['statutory_due'] ?? 0);
+        // Remitted pension (employee+employer) / tax is no longer owed.
+        try {
+            $rem = db()->query("SELECT remittance_type, COALESCE(SUM(amount),0) t FROM fin_payroll_remittances GROUP BY remittance_type")->fetchAll();
+            foreach ($rem as $r) {
+                if ($r['remittance_type'] === 'pension') {
+                    // pension_due holds employer part; statutory holds employee pension+tax.
+                    // Remittance covers both parts: reduce statutory first up to employee share is
+                    // unknown here, so reduce combined pension liability proportionally via total.
+                    $payrollPension = max(0.0, $payrollPension - (float)$r['t']);
+                    // any excess over employer part was employee pension inside statutory
+                    $excess = max(0.0, (float)$r['t'] - (float)($row['pension_due'] ?? 0));
+                    $payrollStatutory = max(0.0, $payrollStatutory - $excess);
+                } else {
+                    $payrollStatutory = max(0.0, $payrollStatutory - (float)$r['t']);
+                }
+            }
+        } catch (Throwable $e) { /* sql/028 not run yet */ }
         $payrollDue = $payrollNet + $payrollPension + $payrollStatutory;
     } catch (Throwable $e) { /* payroll tables not migrated yet */ }
     $bankDebtDue = 0.0;
@@ -1808,7 +1825,7 @@ function finance_dept_costs(string $unitTag, string $dateFrom, string $dateTo): 
         "SELECT category, COALESCE(SUM(amount),0) AS total
          FROM fin_transactions
          WHERE unit_tag = ? AND direction = 'outflow'
-           AND category NOT IN ('expense', 'purchase', 'bank_loan_principal', 'internal_transfer', 'opening_balance')
+           AND category NOT IN ('expense', 'purchase', 'bank_loan_principal', 'internal_transfer', 'opening_balance', 'payroll_expense', 'pension_remittance', 'tax_remittance')
            AND (source_table IS NULL OR source_table NOT IN ('fin_expenses','fin_contract_payments','fin_staff_loans'))
            AND transaction_date BETWEEN ? AND ?
          GROUP BY category ORDER BY total DESC"
@@ -5180,6 +5197,57 @@ function payroll_record_payment(int $payslipId, float $amount, string $paymentMe
         if ($ownsTx && db()->inTransaction()) {
             db()->rollBack();
         }
+        throw $e;
+    }
+}
+
+function payroll_remittance_due(int $runId): array
+{
+    $row = db()->prepare("SELECT COALESCE(SUM(pension_employee),0) pe, COALESCE(SUM(COALESCE(pension_employer, base_salary*0.11)),0) pr, COALESCE(SUM(tax_amount),0) tax FROM fin_payslips WHERE payroll_run_id=?");
+    $row->execute([$runId]); $r = $row->fetch() ?: [];
+    $paid = ['pension'=>0.0,'tax'=>0.0];
+    try {
+        $q = db()->prepare("SELECT remittance_type, COALESCE(SUM(amount),0) t FROM fin_payroll_remittances WHERE payroll_run_id=? GROUP BY remittance_type");
+        $q->execute([$runId]);
+        foreach ($q->fetchAll() as $x) $paid[$x['remittance_type']] = (float)$x['t'];
+    } catch (Throwable $e) {}
+    $pensionDue = round((float)($r['pe']??0) + (float)($r['pr']??0), 2);
+    $taxDue = round((float)($r['tax']??0), 2);
+    return ['pension_due'=>$pensionDue,'pension_paid'=>$paid['pension'],'pension_remaining'=>max(0.0,round($pensionDue-$paid['pension'],2)),
+            'tax_due'=>$taxDue,'tax_paid'=>$paid['tax'],'tax_remaining'=>max(0.0,round($taxDue-$paid['tax'],2))];
+}
+
+function payroll_record_remittance(int $runId, string $type, float $amount, ?int $bankAccountId, ?string $notes, int $recordedBy): void
+{
+    if (!in_array($type, ['pension','tax'], true)) throw new InvalidArgumentException('Invalid remittance type.');
+    $amount = round($amount, 2);
+    if ($amount <= 0) throw new InvalidArgumentException('Amount must be greater than zero.');
+    $ownsTx = false;
+    if (!db()->inTransaction()) { db()->beginTransaction(); $ownsTx = true; }
+    try {
+        $run = db()->prepare("SELECT status FROM fin_payroll_runs WHERE id=? FOR UPDATE");
+        $run->execute([$runId]); $run = $run->fetch();
+        if (!$run) throw new RuntimeException('Payroll run not found.');
+        if (($run['status'] ?? '') !== 'finalized') throw new RuntimeException('Finalize payroll before remitting pension/tax.');
+        $due = payroll_remittance_due($runId);
+        $remaining = $due[$type . '_remaining'];
+        if ($amount > $remaining + 0.01) throw new InvalidArgumentException("Amount exceeds remaining {$type} due ({$remaining} ETB).");
+        $method = 'cash';
+        if ($bankAccountId) {
+            $a = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id=?");
+            $a->execute([$bankAccountId]); $acc = $a->fetch();
+            if (!$acc) throw new RuntimeException('Account not found.');
+            $method = match($acc['account_type']) { 'bank'=>'bank','mobile'=>'telebirr',default=>'cash' };
+        }
+        db()->prepare("INSERT INTO fin_payroll_remittances (payroll_run_id, remittance_type, amount, bank_account_id, payment_date, notes, recorded_by) VALUES (?,?,?,?,CURDATE(),?,?)")
+            ->execute([$runId,$type,$amount,$bankAccountId ?: null,$notes ?: null,$recordedBy]);
+        // Cash out once. NOT a new P&L expense: gross+employer pension already expensed at finalize.
+        finance_record_transaction('outflow',$amount,'general_overhead',$type.'_remittance',date('Y-m-d'),
+            ucfirst($type)." remittance payroll run #{$runId}".($notes?" ({$notes})":''),'fin_payroll_runs',$runId,null,$method,$bankAccountId);
+        if ($ownsTx && db()->inTransaction()) db()->commit();
+        log_activity('finance','create','fin_payroll_remittances',$runId,"{$type} remittance {$amount} ETB run #{$runId}");
+    } catch (Throwable $e) {
+        if ($ownsTx && db()->inTransaction()) db()->rollBack();
         throw $e;
     }
 }
