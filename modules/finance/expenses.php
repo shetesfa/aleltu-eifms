@@ -17,6 +17,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $expDate  = trim($_POST['expense_date'] ?? date('Y-m-d'));
             $desc     = trim($_POST['description'] ?? '');
             $rcptName = trim($_POST['recipient_name'] ?? '');
+            $payMethodInput = strtolower(trim($_POST['payment_method'] ?? 'bank'));
+            if (!in_array($payMethodInput, ['bank','cash','telebirr','check'], true)) $payMethodInput = 'bank';
+            $chequeNumber = trim($_POST['cheque_number'] ?? '') ?: null;
+            if ($payMethodInput === 'check' && (!$chequeNumber || !$bankId)) {
+                throw new InvalidArgumentException(current_locale() === 'am' ? 'በቼክ ሲከፈል የቼክ ቁጥርና የባንክ አካውንት ያስፈልጋል።' : 'Cheque expense needs cheque number and bank account.');
+            }
 
             if ($amount <= 0) {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'የወጪው መጠን ከ 0 በላይ መሆን አለበት።' : 'Amount must be positive.');
@@ -36,16 +42,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $status = $autoApprove ? 'approved' : 'pending';
             $approverId = $autoApprove ? $currentUser['id'] : null;
 
-            $stmt = db()->prepare(
-                "INSERT INTO fin_expenses (unit_tag, category, amount, bank_account_id, withdrawal_type, expense_date, description, recipient_name, requested_by, approved_by, status, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())"
-            );
-            $stmt->execute([$unitTag, $cat, $amount, $bankId, $wType, $expDate, $desc ?: null, $rcptName ?: null, $currentUser['id'], $approverId, $status]);
+            $expCols = "unit_tag, category, amount, bank_account_id, withdrawal_type, expense_date, description, recipient_name, requested_by, approved_by, status, created_at";
+            $expVals = [$unitTag, $cat, $amount, $bankId, $wType, $expDate, $desc ?: null, $rcptName ?: null, $currentUser['id'], $approverId, $status];
+            $expMarks = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()";
+            if (db_column_exists('fin_expenses', 'payment_method')) {
+                $expCols .= ", payment_method, cheque_number"; $expMarks .= ", ?, ?";
+                $expVals[] = $payMethodInput; $expVals[] = $chequeNumber;
+            }
+            db()->prepare("INSERT INTO fin_expenses ({$expCols}) VALUES ({$expMarks})")->execute($expVals);
             $expId = (int) db()->lastInsertId();
 
             if ($autoApprove) {
-                $payMethod = 'cash';
-                if ($bankId) {
+                $payMethod = $payMethodInput === 'check' ? 'check' : 'cash';
+                if ($bankId && $payMethod !== 'check') {
                     $accStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
                     $accStmt->execute([$bankId]);
                     $accType = $accStmt->fetchColumn();
@@ -57,19 +66,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $payMethod = 'bank';
                     }
                 }
-                finance_record_transaction(
-                    'outflow',
-                    $amount,
-                    $unitTag,
-                    'expense',
-                    $expDate,
-                    $desc ?: "የወጪ ክፍያ #{$expId}",
-                    'fin_expenses',
-                    $expId,
-                    null,
-                    $payMethod,
-                    $bankId
+                $txId = finance_record_transaction(
+                    'outflow', $amount, $unitTag, 'expense', $expDate,
+                    ($desc ?: "የወጪ ክፍያ #{$expId}") . ($payMethod === 'check' ? " [Cheque #{$chequeNumber}]" : ''),
+                    'fin_expenses', $expId, null, $payMethod, $bankId
                 );
+                if ($payMethod === 'check') {
+                    cheque_create_linked('issued', $chequeNumber, $bankId, $rcptName ?: $cat, $amount,
+                        'fin_expenses', $expId, $txId, $unitTag, "Expense #{$expId}: {$cat}");
+                }
             }
 
             log_activity('finance', 'create', 'fin_expenses', $expId, "Recorded {$amount} ETB expense for {$unitTag} (Status: {$status})");
@@ -395,6 +400,17 @@ if (!empty($filterPerson)) {
                         <option value="<?= (int)$ba['id'] ?>"><?= h($ba['bank_name']) ?> (<?= h($ba['account_type']) ?> - <?= h($ba['account_number']) ?>)</option>
                     <?php endforeach; ?>
                 </select>
+            </div>
+
+            <div class="form-group" style="margin-bottom:12px">
+                <label style="font-size:12.5px;font-weight:700">💳 የክፍያ ዘዴ (Payment Method)</label>
+                <select name="payment_method" style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border)">
+                    <option value="bank">ባንክ (Bank)</option>
+                    <option value="cash">ጥሬ ገንዘብ (Cash)</option>
+                    <option value="telebirr">Telebirr</option>
+                    <option value="check">ቼክ (Cheque — አንድ ጊዜ ብቻ ይቀነሳል)</option>
+                </select>
+                <input type="text" name="cheque_number" placeholder="የቼክ ቁጥር (ለቼክ ግዴታ / Cheque #)" style="width:100%;padding:8px;font-size:13px;border-radius:4px;border:1px solid var(--border);margin-top:6px">
             </div>
 
             <div class="form-group" style="margin-bottom:12px">

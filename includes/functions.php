@@ -1397,7 +1397,12 @@ function finance_record_transaction(
         $tStmt = db()->prepare("SELECT account_type FROM fin_bank_accounts WHERE id = ?");
         $tStmt->execute([$bankAccountId]);
         $aType = $tStmt->fetchColumn();
-        if ($aType) $paymentMethod = ($aType === 'cash') ? 'cash' : (($aType === 'mobile' || $aType === 'telebirr') ? 'telebirr' : 'bank');
+        // Cheque stays 'check' (single booking: money moves once here, the
+        // linked cheque clearing later is memo-only). Cash/Telebirr cannot
+        // issue/receive a cheque.
+        if ($paymentMethod === 'check') {
+            if ($aType !== 'bank') throw new InvalidArgumentException('ቼክ ከባንክ አካውንት ብቻ ይወጣል/ይገባል፤ ካዝና ወይም Telebirr አይቻልም። (Cheque payments need a bank account, not cash/Telebirr.)');
+        } elseif ($aType) $paymentMethod = ($aType === 'cash') ? 'cash' : (($aType === 'mobile' || $aType === 'telebirr') ? 'telebirr' : 'bank');
     }
     if ($normDirection === 'outflow' && strtolower(trim($category)) !== 'opening_balance') {
         finance_assert_sufficient_balance($bankAccountId, $amount);
@@ -1524,10 +1529,41 @@ function finance_transactions_list(?string $unitTag = null, ?string $paymentMeth
     return $stmt->fetchAll();
 }
 
+function db_column_exists(string $table, string $column): bool
+{
+    static $cache = [];
+    $key = $table . '.' . $column;
+    if (!isset($cache[$key])) {
+        try {
+            $q = db()->prepare("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?");
+            $q->execute([$table, $column]);
+            $cache[$key] = (int)$q->fetchColumn() > 0;
+        } catch (Throwable $e) { $cache[$key] = false; }
+    }
+    return $cache[$key];
+}
+// Value of goods physically received so far: payment/payable cap for a
+// partially received PO (received 40 of 100 @10 = pay at most 400).
+function po_received_value_cap(array $po): float
+{
+    $qty = (float)($po['quantity'] ?? 0);
+    $unit = (float)($po['unit_price'] ?? 0);
+    if ($unit <= 0 && $qty > 0) $unit = (float)($po['total_amount'] ?? 0) / $qty;
+    $receivedQty = isset($po['received_quantity']) && $po['received_quantity'] !== null
+        ? (float)$po['received_quantity']
+        : (($po['status'] ?? '') === 'received' ? $qty : 0.0); // pre-sql/032 rows
+    $receivedQty = max(0.0, min($qty, $receivedQty));
+    return round(min((float)($po['total_amount'] ?? 0), $receivedQty * $unit), 2);
+}
+function po_payable_remaining(array $po): float
+{
+    return round(max(0.0, po_received_value_cap($po) - (float)($po['amount_paid'] ?? 0)), 2);
+}
+
 // Records a payment (full or partial) against a Purchase Order. Goods can
 // be received from Store before the supplier is fully paid — this lets
 // Finance pay in installments until amount_paid reaches total_amount.
-function po_record_payment(int $poId, float $amount, string $paymentMethod, ?string $notes, ?int $bankAccountId = null): void
+function po_record_payment(int $poId, float $amount, string $paymentMethod, ?string $notes, ?int $bankAccountId = null, ?string $chequeNumber = null): void
 {
     if ($amount <= 0) {
         throw new InvalidArgumentException('Payment amount must be greater than zero.');
@@ -1549,9 +1585,15 @@ function po_record_payment(int $poId, float $amount, string $paymentMethod, ?str
         if ($po['status'] !== 'received') {
             throw new RuntimeException('ክፍያ ከመፈጸሙ በፊት እቃው በመጋዘን ኃላፊው በአካል መረከቡ መረጋገጥ አለበት (Goods must be physically received and verified by Storekeeper before payment can be issued).');
         }
-        $remaining = (float) $po['total_amount'] - (float) $po['amount_paid'];
+        $paymentMethod = strtolower(trim($paymentMethod));
+        if (!in_array($paymentMethod, ['bank', 'cash', 'telebirr', 'check'], true)) throw new InvalidArgumentException('Invalid payment method.');
+        if ($paymentMethod === 'check' && (trim((string)$chequeNumber) === '' || !$bankAccountId)) {
+            throw new InvalidArgumentException('በቼክ ሲከፈል የቼክ ቁጥርና የባንክ አካውንት ያስፈልጋል። (Cheque payment needs cheque number and bank account.)');
+        }
+        // Partial receipt caps payment at received qty x unit price.
+        $remaining = po_payable_remaining($po);
         if ($amount > $remaining + 0.01) {
-            throw new RuntimeException("Payment of {$amount} exceeds the remaining balance of {$remaining} ETB.");
+            throw new RuntimeException("ክፍያው ከተረከበው እቃ ዋጋ ሊበልጥ አይችልም፦ የተረከበ ዋጋ " . number_format(po_received_value_cap($po), 2) . " ብር፣ ቀሪ የሚከፈል {$remaining} ብር ነው። (Payment exceeds received-goods value; payable remaining is {$remaining} ETB.)");
         }
 
         $newPaid = (float) $po['amount_paid'] + $amount;
@@ -1559,8 +1601,8 @@ function po_record_payment(int $poId, float $amount, string $paymentMethod, ?str
         db()->prepare("UPDATE fin_purchase_orders SET amount_paid = ?, payment_status = ? WHERE id = ?")
             ->execute([$newPaid, $status, $poId]);
 
-        $desc = "Payment to {$po['supplier_name']} for PO#{$poId}" . ($notes ? " — {$notes}" : '');
-        finance_record_transaction(
+        $desc = "Payment to {$po['supplier_name']} for PO#{$poId}" . ($paymentMethod === 'check' ? " [Cheque #{$chequeNumber}]" : '') . ($notes ? " — {$notes}" : '');
+        $txId = finance_record_transaction(
             'outflow',
             $amount,
             'warehouse',
@@ -1573,6 +1615,12 @@ function po_record_payment(int $poId, float $amount, string $paymentMethod, ?str
             $paymentMethod,
             $bankAccountId
         );
+        if ($paymentMethod === 'check') {
+            // Linked cheque: money already deducted once above; clearing
+            // this cheque later must NOT deduct again (memo-only).
+            cheque_create_linked('issued', trim((string)$chequeNumber), $bankAccountId, $po['supplier_name'], $amount,
+                'fin_purchase_orders', $poId, $txId, 'warehouse', "PO #{$poId} supplier payment");
+        }
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
@@ -1715,8 +1763,16 @@ function finance_receivables_summary(): array
  */
 function finance_payables_summary(): array
 {
+    // Payable = received-goods value minus paid (partial receipt cap).
+    $hasRecv = db_column_exists('fin_purchase_orders', 'received_quantity');
+    $capExpr = $hasRecv
+        ? "LEAST(total_amount, LEAST(quantity, GREATEST(COALESCE(received_quantity,0),0)) * CASE WHEN unit_price > 0 THEN unit_price ELSE total_amount / NULLIF(quantity,0) END)"
+        : "total_amount";
+    $capExprPo = $hasRecv
+        ? "LEAST(po.total_amount, LEAST(po.quantity, GREATEST(COALESCE(po.received_quantity,0),0)) * CASE WHEN po.unit_price > 0 THEN po.unit_price ELSE po.total_amount / NULLIF(po.quantity,0) END)"
+        : "po.total_amount";
     $total = (float) db()->query(
-        "SELECT COALESCE(SUM(GREATEST(total_amount - amount_paid, 0)), 0)
+        "SELECT COALESCE(SUM(GREATEST({$capExpr} - amount_paid, 0)), 0)
          FROM fin_purchase_orders
          WHERE payment_status != 'paid' AND status = 'received'"
     )->fetchColumn();
@@ -1726,7 +1782,7 @@ function finance_payables_summary(): array
                 COUNT(*) AS po_count,
                 COALESCE(SUM(po.total_amount),0) AS total_ordered,
                 COALESCE(SUM(po.amount_paid),0) AS paid,
-                COALESCE(SUM(GREATEST(po.total_amount - po.amount_paid, 0)),0) AS outstanding
+                COALESCE(SUM(GREATEST({$capExprPo} - po.amount_paid, 0)),0) AS outstanding
          FROM fin_purchase_orders po
          WHERE po.payment_status != 'paid' AND po.status = 'received'
          GROUP BY po.supplier_name
@@ -1910,23 +1966,24 @@ function expense_create(array $data): int
     $bankAccountId = !empty($data['bank_account_id']) ? (int)$data['bank_account_id'] : null;
     $withdrawalType = !empty($data['withdrawal_type']) ? trim($data['withdrawal_type']) : 'operating_expense';
     $recipientName = !empty($data['recipient_name']) ? trim($data['recipient_name']) : null;
+    $payMethod = strtolower(trim($data['payment_method'] ?? 'bank'));
+    if (!in_array($payMethod, ['bank', 'cash', 'telebirr', 'check'], true)) $payMethod = 'bank';
+    $chequeNumber = trim($data['cheque_number'] ?? '') ?: null;
+    if ($payMethod === 'check' && (!$chequeNumber || !$bankAccountId)) {
+        throw new InvalidArgumentException('በቼክ ሲከፈል የቼክ ቁጥርና የባንክ አካውንት ያስፈልጋል። (Cheque expense needs cheque number and bank account.)');
+    }
     if ($bankAccountId) finance_assert_sufficient_balance($bankAccountId, (float)$data['amount']);
 
-    $stmt = db()->prepare(
-        "INSERT INTO fin_expenses (unit_tag, category, amount, bank_account_id, withdrawal_type, expense_date, description, recipient_name, requested_by, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')"
-    );
-    $stmt->execute([
-        $data['unit_tag'],
-        $data['category'],
-        (float)$data['amount'],
-        $bankAccountId,
-        $withdrawalType,
-        $data['expense_date'],
-        $data['description'] ?: null,
-        $recipientName,
-        (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)
-    ]);
+    $cols = "unit_tag, category, amount, bank_account_id, withdrawal_type, expense_date, description, recipient_name, requested_by, status";
+    $vals = [$data['unit_tag'], $data['category'], (float)$data['amount'], $bankAccountId, $withdrawalType,
+             $data['expense_date'], $data['description'] ?: null, $recipientName,
+             (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1)];
+    $marks = "?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending'";
+    if (db_column_exists('fin_expenses', 'payment_method')) {
+        $cols .= ", payment_method, cheque_number"; $marks .= ", ?, ?";
+        $vals[] = $payMethod; $vals[] = $chequeNumber;
+    }
+    db()->prepare("INSERT INTO fin_expenses ({$cols}) VALUES ({$marks})")->execute($vals);
     $id = (int) db()->lastInsertId();
     log_activity('finance', 'create', 'fin_expenses', $id, "Expense/Withdrawal requested: {$withdrawalType} / {$data['category']} {$data['amount']} ETB");
     return $id;
@@ -1963,7 +2020,13 @@ function expense_approve(int $expenseId, ?string $overrideReason = null): void
         }
 
         $paymentMethod = 'cash'; // no account chosen = petty cash, not first bank account
-        if ($bankAccountId) {
+        $isCheque = (($expense['payment_method'] ?? '') === 'check');
+        if ($isCheque) {
+            if (!$bankAccountId || empty($expense['cheque_number'])) {
+                throw new RuntimeException('በቼክ ወጪ የቼክ ቁጥርና የባንክ አካውንት ያስፈልጋል። (Cheque expense needs cheque number and bank account.)');
+            }
+            $paymentMethod = 'check';
+        } elseif ($bankAccountId) {
             $accType = db()->query("SELECT account_type FROM fin_bank_accounts WHERE id = {$bankAccountId}")->fetchColumn();
             if ($accType === 'cash') $paymentMethod = 'cash';
             // 2026-11-28: 'mobile' is NOT a valid fin_transactions.payment_method
@@ -1972,11 +2035,17 @@ function expense_approve(int $expenseId, ?string $overrideReason = null): void
             elseif ($accType === 'mobile') $paymentMethod = 'telebirr';
         }
 
-        finance_record_transaction(
+        $txId = finance_record_transaction(
             'outflow', (float) $expense['amount'], $expense['unit_tag'], $category,
-            $expense['expense_date'], $desc,
+            $expense['expense_date'], $desc . ($isCheque ? " [Cheque #{$expense['cheque_number']}]" : ''),
             'fin_expenses', $expenseId, null, $paymentMethod, $bankAccountId
         );
+        if ($isCheque) {
+            // Deducted once above; linked cheque clearing is memo-only.
+            cheque_create_linked('issued', $expense['cheque_number'], $bankAccountId,
+                $expense['recipient_name'] ?: $expense['category'], (float)$expense['amount'],
+                'fin_expenses', $expenseId, $txId, $expense['unit_tag'], "Expense #{$expenseId}: {$expense['category']}");
+        }
         db()->commit();
         log_activity('finance', 'update', 'fin_expenses', $expenseId, 'Expense/Withdrawal approved and booked to cash flow');
     } catch (Throwable $e) {
@@ -2063,7 +2132,7 @@ function purchase_order_approve(int $poId): void
 }
 
 // Goods receipt: receives PO goods physically into warehouse, creates batch, movement & syncs total
-function purchase_order_receive(int $poId, int $warehouseId): void
+function purchase_order_receive(int $poId, int $warehouseId, ?float $receiveQty = null): void
 {
     $ownsTx = false;
     if (!db()->inTransaction()) {
@@ -2077,17 +2146,27 @@ function purchase_order_receive(int $poId, int $warehouseId): void
         $poStmt = db()->prepare("SELECT * FROM fin_purchase_orders WHERE id = ? FOR UPDATE");
         $poStmt->execute([$poId]);
         $po = $poStmt->fetch();
-        if (!$po || !in_array($po['status'], ['approved', 'sent', 'pending_receipt'], true)) {
-            throw new RuntimeException('Purchase order must be approved (and not already received) before receiving goods.');
+        if (!$po || !in_array($po['status'], ['approved', 'sent', 'pending_receipt', 'received'], true)) {
+            throw new RuntimeException('Purchase order must be approved before receiving goods.');
         }
-        $claim = db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ? AND status IN ('approved', 'sent', 'pending_receipt')");
-        $claim->execute([$poId]);
-        if ($claim->rowCount() !== 1) {
-            throw new RuntimeException('Purchase order was already received.');
-        }
-
         $stockItemId = (int) $po['stock_item_id'];
-        $qty = (float) $po['quantity'];
+        $alreadyReceived = isset($po['received_quantity']) && $po['received_quantity'] !== null
+            ? (float)$po['received_quantity']
+            : (($po['status'] === 'received') ? (float)$po['quantity'] : 0.0);
+        $remainingQty = round((float)$po['quantity'] - $alreadyReceived, 2);
+        if ($remainingQty <= 0) throw new RuntimeException('Purchase order was already fully received.');
+        $qty = $receiveQty === null ? $remainingQty : round($receiveQty, 2);
+        if ($qty <= 0 || $qty > $remainingQty + 0.0001) {
+            throw new InvalidArgumentException("የተረከበ መጠን ከቀረው {$remainingQty} ሊበልጥ አይችልም። (Received qty cannot exceed remaining {$remainingQty}.)");
+        }
+        $newReceivedQty = round($alreadyReceived + $qty, 2);
+        if (db_column_exists('fin_purchase_orders', 'received_quantity')) {
+            db()->prepare("UPDATE fin_purchase_orders SET status = 'received', received_quantity = ? WHERE id = ?")
+                ->execute([$newReceivedQty, $poId]);
+        } else {
+            if ($qty < $remainingQty - 0.0001) throw new RuntimeException('Run sql/032 before partial PO receipt.');
+            db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ?")->execute([$poId]);
+        }
         $unitCost = (float) $po['unit_price'];
         if ($unitCost <= 0 && $qty > 0 && !empty($po['total_amount'])) {
             $unitCost = round((float)$po['total_amount'] / $qty, 4);
@@ -2100,8 +2179,9 @@ function purchase_order_receive(int $poId, int $warehouseId): void
 
         // Close only the exact PO receiving row(s) — never a LIKE match that
         // could also hit PO#12 when receiving PO#1.
-        db()->prepare("UPDATE wh_store_receiving SET status = 'stored', received_quantity = ?, received_by = ?, received_at = NOW() WHERE source_reference IN (?, ?) AND status = 'pending_receipt'")
-            ->execute([$qty, $userId, "PO#{$poId}", "PO #{$poId}"]);
+        $fullyReceived = $newReceivedQty >= (float)$po['quantity'] - 0.0001;
+        db()->prepare("UPDATE wh_store_receiving SET status = ?, received_quantity = ?, received_by = ?, received_at = NOW() WHERE source_reference IN (?, ?) AND status = 'pending_receipt'")
+            ->execute([$fullyReceived ? 'stored' : 'pending_receipt', $newReceivedQty, $userId, "PO#{$poId}", "PO #{$poId}"]);
 
         // Department-linked PO: physically issue to the department, capped at
         // what the department still needs (mirror of store_confirm_receipt
@@ -3699,8 +3779,14 @@ function dispatch_record_payment(int $dispatchId, float $amount, string $payment
         $stmt->execute([$dispatchId, $amount, $paymentMethod, $bankAccountId ?: null, $refNo ?: null, $notes ?: null, $receivedBy]);
         if ($idempotencyKey) { try { db()->prepare("UPDATE dist_dispatch_payments SET idempotency_key=? WHERE id=?")->execute([$idempotencyKey,(int)db()->lastInsertId()]); } catch(Throwable) {} }
 
-        // Book cash/bank inflow in finance transactions
-        finance_record_transaction(
+        $paymentMethod = strtolower(trim($paymentMethod));
+        if (!in_array($paymentMethod, ['bank', 'cash', 'telebirr', 'check'], true)) throw new InvalidArgumentException('Invalid payment method.');
+        if ($paymentMethod === 'check' && (trim((string)$refNo) === '' || !$bankAccountId)) {
+            throw new InvalidArgumentException('በቼክ ሲከፈል የቼክ ቁጥር (reference) እና የባንክ አካውንት ያስፈልጋል። (Cheque sale payment needs cheque number as reference and bank account.)');
+        }
+        // Book cash/bank inflow ONCE (revenue). Linked cheque clearing
+        // later is memo-only, never a second inflow/revenue.
+        $txId = finance_record_transaction(
             'inflow',
             $amount,
             'distribution',
@@ -3713,6 +3799,11 @@ function dispatch_record_payment(int $dispatchId, float $amount, string $payment
             $paymentMethod,
             $bankAccountId
         );
+        if ($paymentMethod === 'check') {
+            cheque_create_linked('received', trim((string)$refNo), $bankAccountId,
+                $disp['driver_name'] ?? $disp['item_name'], $amount,
+                'dist_dispatches', $dispatchId, $txId, 'distribution', "Dispatch #{$dispatchId} sale payment");
+        }
 
         if ($ownsTx && db()->inTransaction()) {
             db()->commit();
@@ -4409,16 +4500,26 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
             throw new RuntimeException("Receiving record not found or already processed.");
         }
         
-        // Derive unit_cost from the linked PO so inventory valuation works.
-        // PO total_amount / quantity = cost per unit. Falls back to 0 if not a purchase.
-        $unitCost = 0.0;
+        // PO-linked receipt: PO must be approved, cumulative received qty
+        // capped at ordered qty (partial receipt cannot unlock full pay).
+        $unitCost = 0.0; $linkedPo = null;
         if (!empty($row['source_reference']) && preg_match('/^PO\s?#(\d+)$/', trim($row['source_reference']), $m)) {
-            $poStmt = db()->prepare("SELECT total_amount, quantity FROM fin_purchase_orders WHERE id = ?");
+            $poStmt = db()->prepare("SELECT * FROM fin_purchase_orders WHERE id = ? FOR UPDATE");
             $poStmt->execute([(int)$m[1]]);
-            $po = $poStmt->fetch();
-            if ($po && (float)$po['quantity'] > 0) {
-                $unitCost = round((float)$po['total_amount'] / (float)$po['quantity'], 4);
+            $linkedPo = $poStmt->fetch();
+            if (!$linkedPo || !in_array($linkedPo['status'], ['approved', 'sent', 'pending_receipt', 'received'], true)) {
+                throw new RuntimeException('ያልጸደቀ PO እቃ መረከብ አይቻልም። (Cannot receive goods for an unapproved purchase order.)');
             }
+            $already = isset($linkedPo['received_quantity']) && $linkedPo['received_quantity'] !== null
+                ? (float)$linkedPo['received_quantity']
+                : (($linkedPo['status'] === 'received') ? (float)$linkedPo['quantity'] : 0.0);
+            if ($already + $receivedQty > (float)$linkedPo['quantity'] + 0.0001) {
+                throw new InvalidArgumentException('የተረከበ መጠን ከታዘዘው ሊበልጥ አይችልም። (Cumulative received qty cannot exceed ordered qty.)');
+            }
+            $linkedPo['_already_received'] = $already;
+            $unitCost = (float)($linkedPo['unit_price'] ?? 0) > 0
+                ? (float)$linkedPo['unit_price']
+                : ((float)$linkedPo['quantity'] > 0 ? round((float)$linkedPo['total_amount'] / (float)$linkedPo['quantity'], 4) : 0.0);
         }
 
         // Add into warehouse stock ledger (item's resolved store) with exact
@@ -4428,9 +4529,14 @@ function store_confirm_receipt(int $receivingId, float $receivedQty, ?string $va
 
         // If this receipt came from a Finance Purchase Order, update the PO
         // status only if it is still awaiting receipt.
-        if (!empty($row['source_reference']) && preg_match('/^PO\s?#(\d+)$/', trim($row['source_reference']), $matches)) {
-            $poId = (int) $matches[1];
-            db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ? AND status IN ('approved', 'sent', 'pending_receipt')")->execute([$poId]);
+        if ($linkedPo) {
+            $poId = (int)$linkedPo['id'];
+            if (db_column_exists('fin_purchase_orders', 'received_quantity')) {
+                db()->prepare("UPDATE fin_purchase_orders SET status = 'received', received_quantity = ? WHERE id = ?")
+                    ->execute([round($linkedPo['_already_received'] + $receivedQty, 2), $poId]);
+            } else {
+                db()->prepare("UPDATE fin_purchase_orders SET status = 'received' WHERE id = ? AND status IN ('approved', 'sent', 'pending_receipt')")->execute([$poId]);
+            }
         }
 
         // If linked to an original Department Material Request
@@ -5314,20 +5420,100 @@ function cheque_create(array $d): int
     $module = trim($d['related_module'] ?? 'finance');
     $userId = (int)($d['recorded_by'] ?? ((function_exists('current_user') && current_user()) ? (function_exists('current_user') && current_user() ? (int)current_user()['id'] : 1) : 1));
 
-    if (empty($num) || empty($bankName) || empty($person) || $amount <= 0) {
+    if (!in_array($type, ['issued', 'received'], true) || empty($num) || empty($bankName) || empty($person) || $amount <= 0) {
         throw new InvalidArgumentException(current_locale() === 'am' ? 'እባክዎ የቼክ ቁጥር፣ ባንክ፣ ስም እና ትክክለኛ የብር መጠን ያስገቡ።' : 'Please fill all required cheque fields correctly.');
     }
-
-    $stmt = db()->prepare(
-        "INSERT INTO fin_cheques 
-         (cheque_type, cheque_number, bank_name, bank_account_id, payee_or_drawer, amount, issue_date, due_date, status, related_module, notes, recorded_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
-    );
-    $stmt->execute([$type, $num, $bankName, $bankAccId, $person, $amount, $issueDate, $dueDate, $module, $notes ?: null, $userId]);
+    $amount = round($amount, 2);
+    // Same cheque recorded twice = double money on clear. Block an active
+    // duplicate (same type/number/bank/amount still pending or cleared).
+    $dup = db()->prepare("SELECT id FROM fin_cheques WHERE cheque_type = ? AND cheque_number = ? AND bank_name = ? AND amount = ? AND status IN ('pending','cleared') LIMIT 1");
+    $dup->execute([$type, $num, $bankName, $amount]);
+    if ($dup->fetchColumn()) {
+        throw new RuntimeException("ቼክ #{$num} ቀድሞ ተመዝግቧል፤ ሁለት ጊዜ መዝገብ ገንዘብ ሁለት ጊዜ ይቆጥራል። (Cheque #{$num} already recorded; recording it again would double-count money.)");
+    }
+    $linkedTable = trim($d['linked_source_table'] ?? '') ?: null;
+    $linkedId = !empty($d['linked_source_id']) ? (int)$d['linked_source_id'] : null;
+    $linkedTxId = !empty($d['transaction_id']) ? (int)$d['transaction_id'] : null;
+    if ($linkedTable && db_column_exists('fin_cheques', 'linked_source_table')) {
+        db()->prepare(
+            "INSERT INTO fin_cheques
+             (cheque_type, cheque_number, bank_name, bank_account_id, payee_or_drawer, amount, issue_date, due_date, status, related_module, notes, recorded_by, linked_source_table, linked_source_id, transaction_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)"
+        )->execute([$type, $num, $bankName, $bankAccId, $person, $amount, $issueDate, $dueDate, $module, $notes ?: null, $userId, $linkedTable, $linkedId, $linkedTxId]);
+    } else {
+        if ($linkedTable) throw new RuntimeException('Run sql/032 before cheque-linked payments.');
+        db()->prepare(
+            "INSERT INTO fin_cheques
+             (cheque_type, cheque_number, bank_name, bank_account_id, payee_or_drawer, amount, issue_date, due_date, status, related_module, notes, recorded_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)"
+        )->execute([$type, $num, $bankName, $bankAccId, $person, $amount, $issueDate, $dueDate, $module, $notes ?: null, $userId]);
+    }
     $chequeId = (int)db()->lastInsertId();
 
     log_activity('finance', 'create', 'fin_cheques', $chequeId, "Recorded {$type} cheque #{$num} of {$amount} ETB for {$person}");
     return $chequeId;
+}
+
+// A cheque is "linked" when its money was already booked once by the
+// PO payment / expense approval / dispatch sale payment that created it.
+// Clearing a linked cheque is memo-only: NO second deduct/inflow.
+function cheque_is_linked(array $ch): bool
+{
+    return !empty($ch['linked_source_table']) && !empty($ch['linked_source_id']);
+}
+function cheque_create_linked(string $type, string $number, ?int $bankAccountId, string $person, float $amount,
+                              string $sourceTable, int $sourceId, int $txId, string $module, string $notes): int
+{
+    $bankName = 'Bank';
+    if ($bankAccountId) {
+        $q = db()->prepare("SELECT bank_name, account_type FROM fin_bank_accounts WHERE id = ?");
+        $q->execute([$bankAccountId]); $acc = $q->fetch();
+        if (!$acc || $acc['account_type'] !== 'bank') {
+            throw new InvalidArgumentException('ቼክ ከባንክ አካውንት ብቻ ይወጣል/ይገባል። (Cheque needs a bank account.)');
+        }
+        $bankName = $acc['bank_name'] ?: 'Bank';
+    }
+    return cheque_create([
+        'cheque_type' => $type, 'cheque_number' => $number, 'bank_name' => $bankName,
+        'bank_account_id' => $bankAccountId, 'payee_or_drawer' => $person, 'amount' => $amount,
+        'related_module' => $module, 'notes' => $notes . ' (money booked once; clearing is memo-only)',
+        'linked_source_table' => $sourceTable, 'linked_source_id' => $sourceId, 'transaction_id' => $txId,
+    ]);
+}
+// Reverse the ONE booking behind a linked cheque (bounce/cancel) and
+// reopen what it had paid. Called at most once: status guard in callers.
+function cheque_reverse_linked_booking(array $ch, string $reason, string $category): void
+{
+    $isIncoming = (($ch['cheque_type'] ?? '') === 'received');
+    $bankId = (int)($ch['cleared_bank_account_id'] ?: $ch['bank_account_id']);
+    finance_record_transaction(
+        $isIncoming ? 'outflow' : 'inflow', (float)$ch['amount'], 'general_overhead', $category,
+        date('Y-m-d'), "Reversal cheque #{$ch['cheque_number']}: {$reason}",
+        'fin_cheques', (int)$ch['id'], null, 'check', $bankId > 0 ? $bankId : null
+    );
+    $src = $ch['linked_source_table']; $srcId = (int)$ch['linked_source_id']; $amt = (float)$ch['amount'];
+    if ($src === 'fin_purchase_orders') {
+        $q = db()->prepare("SELECT total_amount, amount_paid FROM fin_purchase_orders WHERE id = ? FOR UPDATE");
+        $q->execute([$srcId]); $po = $q->fetch();
+        if ($po) {
+            $newPaid = round(max(0.0, (float)$po['amount_paid'] - $amt), 2);
+            $st = $newPaid <= 0.01 ? 'unpaid' : ($newPaid >= (float)$po['total_amount'] - 0.01 ? 'paid' : 'partial');
+            db()->prepare("UPDATE fin_purchase_orders SET amount_paid = ?, payment_status = ? WHERE id = ?")->execute([$newPaid, $st, $srcId]);
+        }
+    } elseif ($src === 'fin_expenses') {
+        // Cheque never paid the expense: back to pending for re-approval.
+        db()->prepare("UPDATE fin_expenses SET status = 'pending', approved_by = NULL WHERE id = ? AND status = 'approved'")->execute([$srcId]);
+    } elseif ($src === 'dist_dispatches') {
+        $q = db()->prepare("SELECT total_price, amount_paid FROM dist_dispatches WHERE id = ? FOR UPDATE");
+        $q->execute([$srcId]); $d = $q->fetch();
+        if ($d) {
+            $newPaid = round(max(0.0, (float)$d['amount_paid'] - $amt), 2);
+            $st = $newPaid <= 0.01 ? 'unpaid' : ($newPaid >= (float)$d['total_price'] - 0.01 ? 'paid' : 'partial');
+            db()->prepare("UPDATE dist_dispatches SET amount_paid = ?, payment_status = ? WHERE id = ?")->execute([$newPaid, $st, $srcId]);
+        }
+    } elseif ($src === 'fin_contract_payments') {
+        try { db()->prepare("UPDATE fin_contract_payments SET status = 'reversed' WHERE id = ?")->execute([$srcId]); } catch (Throwable $e) {}
+    }
 }
 
 function cheque_clear(int $chequeId, int $bankAccountId, string $clearDate, ?string $notes = null): void
@@ -5354,6 +5540,22 @@ function cheque_clear(int $chequeId, int $bankAccountId, string $clearDate, ?str
         $b = $bank->fetch();
         if (!$b) {
             throw new RuntimeException("Bank account not found.");
+        }
+        if (($b['account_type'] ?? '') !== 'bank') {
+            throw new InvalidArgumentException('ቼክ ወደ ባንክ አካውንት ብቻ ይጸድቃል፤ ካዝና/Telebirr አይቻልም። (Cheque clears into a bank account only.)');
+        }
+        if (cheque_is_linked($ch)) {
+            // SINGLE BOOKING: money already moved when the linked PO /
+            // expense / sale payment was recorded. Clearing only marks
+            // the cheque cleared -- no transaction, no balance change.
+            db()->prepare(
+                "UPDATE fin_cheques SET status = 'cleared', cleared_date = ?, cleared_bank_account_id = ?,
+                 notes = CONCAT(IFNULL(notes,''), IF(notes IS NULL OR notes='', '', ' | '), ?)
+                 WHERE id = ?"
+            )->execute([$clearDate, $bankAccountId, 'Cleared (memo-only, money booked once at payment)' . ($notes ? ": {$notes}" : ''), $chequeId]);
+            if ($ownsTx && db()->inTransaction()) db()->commit();
+            log_activity('finance', 'update', 'fin_cheques', $chequeId, "Linked cheque #{$ch['cheque_number']} cleared memo-only (no second booking)");
+            return;
         }
 
         $type = $ch['cheque_type'] ?? $ch['direction'] ?? $ch['type'] ?? 'issued';
@@ -5414,12 +5616,14 @@ function cheque_bounce(int $chequeId, string $reason): void
         if (!$ch) {
             throw new RuntimeException("Cheque not found.");
         }
-        if ($ch['status'] === 'bounced') {
-            throw new RuntimeException("Cheque is already marked as bounced.");
+        if (!in_array($ch['status'], ['pending', 'cleared'], true)) {
+            throw new RuntimeException("Cheque cannot be bounced: current status is '{$ch['status']}'.");
         }
-
-        // If previously cleared, post reversal transaction to restore bank balance
-        if ($ch['status'] === 'cleared') {
+        if (cheque_is_linked($ch)) {
+            // Money was booked at payment time, so bounce reverses it
+            // (even if never cleared) and reopens PO/expense/dispatch.
+            cheque_reverse_linked_booking($ch, $reason, 'cheque_bounce_reversal');
+        } elseif ($ch['status'] === 'cleared') {
             $type = $ch['cheque_type'] ?? $ch['direction'] ?? $ch['type'] ?? 'issued';
             $isIncoming = in_array(strtolower($type), ['received', 'incoming', 'inflow'], true);
             $revDirection = $isIncoming ? 'outflow' : 'inflow';
@@ -5472,12 +5676,12 @@ function cheque_cancel(int $chequeId, string $reason): void
         if (!$ch) {
             throw new RuntimeException("Cheque not found.");
         }
-        if ($ch['status'] === 'cancelled') {
-            throw new RuntimeException("Cheque is already cancelled.");
+        if (!in_array($ch['status'], ['pending', 'cleared'], true)) {
+            throw new RuntimeException("Cheque cannot be cancelled: current status is '{$ch['status']}'.");
         }
-
-        // If previously cleared, post reversal transaction to restore bank balance
-        if ($ch['status'] === 'cleared') {
+        if (cheque_is_linked($ch)) {
+            cheque_reverse_linked_booking($ch, $reason, 'cheque_cancellation_reversal');
+        } elseif ($ch['status'] === 'cleared') {
             $type = $ch['cheque_type'] ?? $ch['direction'] ?? $ch['type'] ?? 'issued';
             $isIncoming = in_array(strtolower($type), ['received', 'incoming', 'inflow'], true);
             $revDirection = $isIncoming ? 'outflow' : 'inflow';

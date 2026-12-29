@@ -23,67 +23,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException(current_locale() === 'am' ? 'እባክዎ የተከፈለበትን የባንክ አካውንት ይምረጡ።' : 'Please select bank account.');
             }
 
-            $ownsTx = false;
-            if (!db()->inTransaction()) {
-                db()->beginTransaction();
-                $ownsTx = true;
-            }
-
-            // Get PO with row lock
-            $po = db()->prepare("SELECT * FROM fin_purchase_orders WHERE id = ? FOR UPDATE");
-            $po->execute([$poId]);
-            $p = $po->fetch();
-            if (!$p) {
-                throw new RuntimeException(current_locale() === 'am' ? 'የግዢ ትዕዛዙ አልተገኘም።' : 'Purchase order not found.');
-            }
-
-            if ($p['status'] !== 'received') { throw new RuntimeException('PO must be approved and goods received before payment.'); }
-            $remaining = max(0, (float)$p['total_amount'] - (float)$p['amount_paid']);
-            if ($amount > $remaining + 0.01) {
-                throw new RuntimeException(current_locale() === 'am' ? "የክፍያው መጠን ከቀረው ዕዳ ({$remaining} ብር) በላይ መሆን አይችልም።" : "Payment exceeds remaining balance.");
-            }
-
-            $newPaid = (float)$p['amount_paid'] + $amount;
-            $newStatus = ($newPaid >= (float)$p['total_amount'] - 0.01) ? 'paid' : 'partial';
-
-            // Bank details
-            $bank = db()->prepare("SELECT * FROM fin_bank_accounts WHERE id = ?");
-            $bank->execute([$bankAccountId]);
-            $b = $bank->fetch();
-            $method = ($b && $b['account_type'] === 'cash') ? 'cash' : (($b && $b['account_type'] === 'mobile') ? 'telebirr' : 'bank');
-
-            // Update PO
-            db()->prepare("UPDATE fin_purchase_orders SET amount_paid = ?, payment_status = ? WHERE id = ?")
-                ->execute([$newPaid, $newStatus, $poId]);
-
-            // Record transaction outflow in finance
-            finance_record_transaction(
-                'outflow',
-                $amount,
-                'warehouse',
-                'purchase',
-                date('Y-m-d'),
-                "ለአቅራቢ የተፈጸመ ክፍያ (PO #{$poId} - {$p['supplier_name']})" . ($refNo ? " [Ref: {$refNo}]" : ""),
-                'fin_purchase_orders',
-                $poId,
-                null,
-                $method,
-                $bankAccountId
-            );
-
-            if ($ownsTx && db()->inTransaction()) {
-                db()->commit();
-            }
-
-            log_activity('finance', 'create', 'fin_purchase_orders', $poId, "Recorded {$amount} ETB payment to supplier {$p['supplier_name']} for PO #{$poId}");
+            // Single choke point: received-qty cap + cheque single-booking.
+            $method = strtolower(trim($_POST['payment_method'] ?? 'bank'));
+            po_record_payment($poId, $amount, $method, $notes ?: null, $bankAccountId,
+                $method === 'check' ? ($refNo ?: null) : null);
+            log_activity('finance', 'create', 'fin_purchase_orders', $poId, "Recorded {$amount} ETB supplier payment ({$method}) for PO #{$poId}");
             flash(current_locale() === 'am' ? "✓ ለአቅራቢው {$amount} ብር ክፍያ በተሳካ ሁኔታ ተፈጽሞ ከባንኩ ተቀንሷል!" : "Payment recorded successfully.");
             header('Location: ' . BASE_URL . '/modules/finance/payables.php');
             exit;
         }
     } catch (Throwable $e) {
-        if (isset($ownsTx) && $ownsTx && db()->inTransaction()) {
-            db()->rollBack();
-        }
         flash(current_locale() === 'am' ? 'ስህተት፦ ' . $e->getMessage() : 'Error: ' . $e->getMessage(), 'error');
     }
 }
@@ -199,7 +148,7 @@ $pos = db()->query(
             </thead>
             <tbody>
                 <?php foreach ($pos as $p): 
-                    $rem = max(0, (float)$p['total_amount'] - (float)$p['amount_paid']);
+                    $rem = po_payable_remaining($p); // received-goods cap
                 ?>
                     <tr>
                         <td><strong>PO-<?= (int)$p['id'] ?></strong></td>
@@ -264,7 +213,15 @@ $pos = db()->query(
             </div>
 
             <div class="form-group">
-                <label>የቼክ / የባንክ ማመሳከሪያ ቁጥር (Ref / Cheque No)</label>
+                <label>የክፍያ ዘዴ (Payment Method)</label>
+                <select name="payment_method" style="width:100%;font-size:14px;padding:8px">
+                    <option value="bank">ባንክ (Bank)</option>
+                    <option value="cash">ጥሬ ገንዘብ (Cash)</option>
+                    <option value="check">ቼክ (Cheque — ገንዘቡ አንድ ጊዜ ብቻ ይቀነሳል)</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>የቼክ / የባንክ ማመሳከሪያ ቁጥር (Ref / Cheque No — ለቼክ ግዴታ)</label>
                 <input type="text" name="reference_no" placeholder="ለምሳሌ፡ CHQ-9901...">
             </div>
 
