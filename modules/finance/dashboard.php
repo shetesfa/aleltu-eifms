@@ -32,7 +32,7 @@ $monthRevenue = finance_revenue_vs_collected($monthStart, $today);
 // All date variables below come from server-side eth_year_range()/eth_month_range() — not user input.
 // Using prepare() for consistency and defence-in-depth.
 // 1. Cash collected from sales dispatches
-$stmtYtdRev = db()->prepare("SELECT COALESCE(SUM(amount_paid), 0) FROM dist_dispatches WHERE status NOT IN ('failed', 'cancelled') AND (DATE(planned_dispatch_at) >= ? OR DATE(created_at) >= ?)");
+$stmtYtdRev = db()->prepare("SELECT COALESCE(SUM(amount_paid), 0) FROM dist_dispatches WHERE status NOT IN ('failed', 'cancelled') AND COALESCE(sale_channel,'direct_sale')='direct_sale' AND (DATE(planned_dispatch_at) >= ? OR DATE(created_at) >= ?)");
 $stmtYtdRev->execute([$yearStart, $yearStart]);
 $ytdRevSales = (float)$stmtYtdRev->fetchColumn();
 // 2. Direct finance income transactions (excluding internal transfers and opening balance)

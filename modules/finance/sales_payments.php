@@ -39,7 +39,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $method = ($bank['account_type'] === 'cash') ? 'cash' : (($bank['account_type'] === 'mobile') ? 'telebirr' : 'bank');
             $fullNotes = "[$bank[bank_name] - $bank[account_number]] " . $notes;
 
-            dispatch_record_payment($dispatchId, $amount, $method, $refNo, $fullNotes, $currentUser['id'], $bankAccountId);
+            dispatch_record_payment($dispatchId, $amount, $method, $refNo, $fullNotes, $currentUser['id'], $bankAccountId, $_POST['idempotency_key'] ?? null);
             flash(current_locale() === 'am' ? '✓ ክፍያው በተሳካ ሁኔታ ተመዝግቧል! ወደ ባንኩ ሂሳብ ገቢ ሆኗል።' : 'Payment recorded successfully.');
         }
         $qs = http_build_query(array_filter([
@@ -368,7 +368,7 @@ $payments = db()->query($paymentsQuery)->fetchAll();
 
         <form method="post">
             <?= csrf_field() ?>
-            <input type="hidden" name="record_payment" value="1">
+            <input type="hidden" name="record_payment" value="1"><input type="hidden" name="idempotency_key" value="<?= bin2hex(random_bytes(16)) ?>">
             <input type="hidden" name="dispatch_id" id="modalDispatchId" value="">
 
             <div class="form-group">
