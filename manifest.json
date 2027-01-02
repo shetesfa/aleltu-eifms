@@ -1,15 +1,25 @@
 {
-  "name": "ተክሉ ጌታቸው የከብት እርባታ እና የወተት ተዋጽኦ ማቀነባበሪያ ድርጅት",
-  "short_name": "ተክሉ ጌታቸው",
-  "start_url": "/aleltu-eifms/index.php",
-  "scope": "/aleltu-eifms/",
+  "name": "\u1270\u12ad\u1209 \u130c\u1273\u1278\u12cd \u12e8\u12a8\u1265\u1275 \u12a5\u122d\u1263\u1273 \u12a5\u1293 \u12e8\u12c8\u1270\u1275 \u1270\u12cb\u133d\u12a6 \u121b\u1240\u1290\u1263\u1260\u122a\u12eb \u12f5\u122d\u1305\u1275",
+  "short_name": "\u1270\u12ad\u1209 \u130c\u1273\u1278\u12cd",
+  "start_url": "/index.php",
+  "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#f4f6f1",
   "theme_color": "#2b5c33",
   "lang": "am",
   "icons": [
-    { "src": "/aleltu-eifms/assets/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
-    { "src": "/aleltu-eifms/assets/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+    {
+      "src": "/assets/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
   ]
 }

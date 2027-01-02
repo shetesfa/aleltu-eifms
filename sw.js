@@ -4,14 +4,14 @@
 // this data changes constantly and must never be served stale. If the
 // network is unreachable, a small offline notice is shown instead.
 
-const CACHE_NAME = 'aleltu-eifms-static-v1';
-const OFFLINE_URL = '/aleltu-eifms/offline.html';
+const CACHE_NAME = 'aleltu-eifms-static-v2';
+const OFFLINE_URL = '/offline.html';
 
 const STATIC_ASSETS = [
-  '/aleltu-eifms/assets/css/app.css',
-  '/aleltu-eifms/assets/icons/icon-192.png',
-  '/aleltu-eifms/assets/icons/icon-512.png',
-  '/aleltu-eifms/manifest.json',
+  '/assets/css/app.css',
+  '/assets/icons/icon-192.png',
+  '/assets/icons/icon-512.png',
+  '/manifest.json',
   OFFLINE_URL
 ];
 
